@@ -42,6 +42,7 @@
 | `/var/lib/webdock/quota_browser_data/account_9225` | `/app/quota_browser_data/account_9225` | **辅账号 Chrome Profile**：端口 9225 独立浏览器数据，隔离辅账号 Cookie。**严禁清理！** |
 | `/var/lib/webdock/quota_data` | `/app/quota_data` | 运行状态数据，包含 SQLite 库（`quota.sqlite3`）、现场截图目录（`screenshots/`）。 |
 | `/var/lib/webdock/quota_data/ATTACH_ENABLED` | `/app/quota_data/ATTACH_ENABLED` | **采集使能门控文件**：人工在 noVNC 完成登录后 `touch` 创建。缺失时容器只跑浏览器不触发 Playwright attach。 |
+| `/var/lib/webdock/quota_data/control_state.json` | `/app/quota_data/control_state.json` | **运行时开关覆盖状态**：记录通过管理页或 API 启停的账号目标与浏览器实例覆盖状态，容器重启后保持生效。 |
 | `/var/log/webdock/quota_logs` | `/app/quota_logs` | Xvfb、x11vnc、noVNC 及多 Chrome 实例标准输出日志。 |
 
 > [!IMPORTANT]
@@ -68,6 +69,13 @@ CHROME_PROXY_SERVER=http://host.docker.internal:7897
 # 多账号声明（格式：id:端口:用户别名）
 # 端口 9224 为首实例，9225 为次实例（各占一半屏幕 680x768 并列排布）
 QUOTA_CODEX_ACCOUNTS="codex:9224:ishell168,codex_2:9225:www.nada.cn"
+
+# 账号与浏览器容器开关（默认值均为 true / 空；可在管理页 /v1/quota/manage 运行时覆盖）
+QUOTA_CODEX_ENABLED=true
+QUOTA_CLAUDE_ENABLED=true
+QUOTA_X_ENABLED=true
+QUOTA_DISABLED_TARGETS=
+QUOTA_DISABLED_BROWSERS=
 
 # 轮询策略、页面休眠与保留周期
 QUOTA_POLL_MINUTES_MIN=20

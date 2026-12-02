@@ -81,8 +81,24 @@ Labels in report cards and alerts will display the username or email prefix in b
   allowing straightforward manual authentication for each account without session crosstalk.
 - **Unified Reporting**: Captures are recorded under their respective provider keys, deduplicated
   independently, and aggregated into a single consolidated daily report card with distinct labels.
-- **Health Verification**: `/healthz` monitors all configured CDP endpoints and reports individual
-  port health in `browser_cdp_ports`.
+- **Health Verification**: `/healthz` monitors all enabled CDP endpoints and reports individual
+  port health in `browser_cdp_ports` (intentionally offlined ports are listed in `disabled_browser_ports`).
+
+## Unified switches & browser offline control
+
+Every account/feature target (`codex`, `codex_2`, `claude`, `x-<account>`) and every Chrome browser
+instance (`9224`, `9225`, ...) can be independently enabled, disabled, or taken offline:
+
+- **Environment defaults**:
+  - `QUOTA_CLAUDE_ENABLED=false`, `QUOTA_CODEX_ENABLED=false`, `QUOTA_X_ENABLED=false` disable platforms by type.
+  - `QUOTA_DISABLED_TARGETS="claude,x-thsottiaux"` and `QUOTA_DISABLED_BROWSERS="9225"` disable specific IDs or Chrome ports.
+  - `QUOTA_ACCOUNTS` JSON entries also support `"enabled": false`.
+- **Runtime control plane & UI** (persisted in `DATA_DIR/control_state.json`):
+  - Web UI: `GET /manage` or `GET /v1/quota/manage` (reachable behind SSO via `/console/quota/api/manage` when proxied).
+  - Status & reset: `GET /v1/quota/control`, `POST /v1/quota/control/reset`.
+  - Per-target toggle: `POST /v1/quota/targets/{target_id}/enable|disable` (immediately closes disabled target tabs and hides them from `/v1/quota/latest`, `/v1/quota/history`, and daily reports while retaining SQLite history).
+  - Per-browser toggle: `POST /v1/quota/browsers/{port}/enable|disable` (gracefully stops or starts the Chrome process for that CDP port and updates `/healthz`).
+  - Global attach toggle: `POST /v1/quota/monitor/enable|disable` (aliases of `/v1/monitor/enable|disable`).
 
 ## Retention
 

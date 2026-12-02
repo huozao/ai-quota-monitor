@@ -17,9 +17,17 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, HTTPException, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from patchright.async_api import async_playwright
 
+from .browser import (
+    close_target_tabs_via_cdp,
+    is_browser_running,
+    resolve_runtime_topology,
+    start_browser_instance,
+    stop_browser_instance,
+    url_matches_target,
+)
 from .chart import generate_weekly_trend_chart
 from .translate import get_cached, set_cached, translate_text
 from .core import (
@@ -30,6 +38,7 @@ from .core import (
     countdown_label,
     get_meta,
     limit_reset_candidate,
+    load_control_state,
     normalize_reset,
     is_reset_post,
     percent,
@@ -38,6 +47,7 @@ from .core import (
     provider_kind,
     record_event_once,
     resolve_accounts,
+    save_control_state,
     set_meta,
     weekly_reset_candidate,
 )
@@ -92,7 +102,9 @@ X_SCREENSHOT_MAX_HEIGHT_PX = 3000
 app = FastAPI(title="quota-monitor", version="0.1.0")
 _task: asyncio.Task[None] | None = None
 _stop = asyncio.Event()
+_wake_event = asyncio.Event()
 _last_cycle_progress: float = 0.0
+MANAGE_HTML_PATH = Path(__file__).with_name("manage.html")
 
 
 def _setup_subreaper() -> None:
@@ -462,17 +474,30 @@ STATUS_LABELS = {
 }
 
 
+def _control_state_path() -> Path:
+    return DATA_DIR / "control_state.json"
+
+
+def get_all_targets() -> list[dict[str, Any]]:
+    """获取所有已配置的目标列表（含已停用目标）。"""
+    all_targets, _, _, _ = resolve_runtime_topology(data_dir=DATA_DIR, profile_dir=str(PROFILE_DIR))
+    return all_targets
+
+
 def get_active_targets() -> list[dict[str, Any]]:
-    """获取当前所有活跃的采集目标列表。"""
-    return resolve_accounts(
-        raw_accounts=os.getenv("QUOTA_ACCOUNTS"),
-        raw_codex_accounts=os.getenv("QUOTA_CODEX_ACCOUNTS"),
-        x_account=X_ACCOUNT,
-    )
+    """获取当前所有活跃的采集目标列表（仅包含目标与所属浏览器均已启用的目标）。"""
+    _, active_targets, _, _ = resolve_runtime_topology(data_dir=DATA_DIR, profile_dir=str(PROFILE_DIR))
+    return active_targets
+
+
+def get_browser_instances() -> list[dict[str, Any]]:
+    """获取当前所有已配置的浏览器实例拓扑。"""
+    _, _, instances, _ = resolve_runtime_topology(data_dir=DATA_DIR, profile_dir=str(PROFILE_DIR))
+    return instances
 
 
 def get_target_by_id(provider_id: str) -> dict[str, Any] | None:
-    for t in get_active_targets():
+    for t in get_all_targets():
         if t["id"] == provider_id:
             return t
     return None
@@ -1242,27 +1267,7 @@ async def _hibernate_page(page: Any, target: dict[str, Any] | str) -> None:
 
 
 def _page_matches(p: Any, target: dict[str, Any] | str) -> bool:
-    if isinstance(target, str):
-        provider = target
-        kind = provider_kind(provider)
-    else:
-        provider = target["id"]
-        kind = target.get("kind", provider_kind(provider))
-
-    url = str(getattr(p, "url", "")).lower()
-
-    # 1. 休眠占位页仅凭 quota-target 锚点精确绑定目标，绝不参与后续站点子串匹配
-    if "about:blank" in url:
-        return f"quota-target={provider.lower()}" in url
-
-    # 2. 匹配在线目标站点 URL
-    if kind == "x" or provider == X_PROVIDER:
-        return "x.com/" in url
-    if kind == "codex":
-        return "codex" in url or "chatgpt.com" in url
-    if kind == "claude":
-        return "claude.ai" in url
-    return kind in url
+    return url_matches_target(str(getattr(p, "url", "")), target)
 
 
 def _find_page(pages: list[Any], target: dict[str, Any] | str) -> Any | None:
@@ -1286,65 +1291,66 @@ async def _run() -> None:
             for t in targets:
                 targets_by_cdp.setdefault(t["cdp_url"], []).append(t)
 
-            async with async_playwright() as pw:
-                for cdp_url, acc_list in targets_by_cdp.items():
-                    try:
-                        browser = await pw.chromium.connect_over_cdp(cdp_url, timeout=30_000)
-                        context = browser.contexts[0] if browser.contexts else None
-                        if context is None:
-                            LOG.warning("CDP endpoint %s has no browser context", cdp_url)
-                            continue
-                        pages = list(context.pages)
-                        claimed_pages: list[Any] = []
-                        for target in acc_list:
-                            _last_cycle_progress = time.time()
-                            provider = target["id"]
-                            kind = target["kind"]
-                            url = target["url"]
-                            matching = [p for p in pages if _page_matches(p, target)]
-                            if not matching:
-                                page = await context.new_page()
-                                await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
-                                pages.append(page)
-                            else:
-                                page = matching[0]
-                                # 保持浏览器单一标签页不变量：自动清理多余的同源重复页
-                                for dup in matching[1:]:
-                                    try:
-                                        await dup.close()
-                                        if dup in pages:
-                                            pages.remove(dup)
-                                    except Exception:
-                                        pass
-                            claimed_pages.append(page)
-                            if kind == "claude" and "#settings/usage" not in page.url:
-                                await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
-                            elif kind == "codex" and "/codex/cloud/settings/" not in page.url:
-                                await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
-                            elif kind == "x" and X_ACCOUNT.lower() not in page.url.lower():
-                                await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
-                            elif "about:blank" in page.url:
-                                await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
-                            captured.append(await _capture(page, provider))
-                            _last_cycle_progress = time.time()
+            if targets_by_cdp:
+                async with async_playwright() as pw:
+                    for cdp_url, acc_list in targets_by_cdp.items():
+                        try:
+                            browser = await pw.chromium.connect_over_cdp(cdp_url, timeout=30_000)
+                            context = browser.contexts[0] if browser.contexts else None
+                            if context is None:
+                                LOG.warning("CDP endpoint %s has no browser context", cdp_url)
+                                continue
+                            pages = list(context.pages)
+                            claimed_pages: list[Any] = []
+                            for target in acc_list:
+                                _last_cycle_progress = time.time()
+                                provider = target["id"]
+                                kind = target["kind"]
+                                url = target["url"]
+                                matching = [p for p in pages if _page_matches(p, target)]
+                                if not matching:
+                                    page = await context.new_page()
+                                    await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+                                    pages.append(page)
+                                else:
+                                    page = matching[0]
+                                    # 保持浏览器单一标签页不变量：自动清理多余的同源重复页
+                                    for dup in matching[1:]:
+                                        try:
+                                            await dup.close()
+                                            if dup in pages:
+                                                pages.remove(dup)
+                                        except Exception:
+                                            pass
+                                claimed_pages.append(page)
+                                if kind == "claude" and "#settings/usage" not in page.url:
+                                    await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+                                elif kind == "codex" and "/codex/cloud/settings/" not in page.url:
+                                    await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+                                elif kind == "x" and X_ACCOUNT.lower() not in page.url.lower():
+                                    await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+                                elif "about:blank" in page.url:
+                                    await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+                                captured.append(await _capture(page, provider))
+                                _last_cycle_progress = time.time()
 
-                        # 自动清理孤儿/未认领标签页：保证每个浏览器实例仅保留活跃目标独占标签页
-                        for extra_page in list(context.pages):
-                            if extra_page not in claimed_pages:
-                                try:
-                                    extra_url = str(getattr(extra_page, "url", ""))
-                                    LOG.info("cleaning up orphan/duplicate page on %s: %s", cdp_url, extra_url)
-                                    await extra_page.close()
-                                    if extra_page in pages:
-                                        pages.remove(extra_page)
-                                except Exception as close_err:
-                                    LOG.debug("failed to close orphan page: %s", close_err)
-                    except Exception as cdp_err:
-                        LOG.warning("cycle for cdp endpoint %s failed: %s: %s", cdp_url, type(cdp_err).__name__, cdp_err)
-                if captured:
-                    await _maybe_daily_report(captured)
-                # CDP attach 的 browser.close() 会关闭用户仍需查看的 Chrome；
-                # async with 退出时只结束 Playwright 连接，浏览器进程和手工登录态保持不动。
+                            # 自动清理孤儿/未认领标签页：保证每个浏览器实例仅保留活跃目标独占标签页
+                            for extra_page in list(context.pages):
+                                if extra_page not in claimed_pages:
+                                    try:
+                                        extra_url = str(getattr(extra_page, "url", ""))
+                                        LOG.info("cleaning up orphan/duplicate page on %s: %s", cdp_url, extra_url)
+                                        await extra_page.close()
+                                        if extra_page in pages:
+                                            pages.remove(extra_page)
+                                    except Exception as close_err:
+                                        LOG.debug("failed to close orphan page: %s", close_err)
+                        except Exception as cdp_err:
+                            LOG.warning("cycle for cdp endpoint %s failed: %s: %s", cdp_url, type(cdp_err).__name__, cdp_err)
+            if captured:
+                await _maybe_daily_report(captured)
+            # CDP attach 的 browser.close() 会关闭用户仍需查看的 Chrome；
+            # async with 退出时只结束 Playwright 连接，浏览器进程和手工登录态保持不动。
         except Exception as exc:
             LOG.warning("monitor cycle failed: %s: %s", type(exc).__name__, exc)
         finally:
@@ -1353,8 +1359,15 @@ async def _run() -> None:
 
         delay = random.uniform(POLL_MIN, POLL_MAX) * 60
         end_time = time.time() + delay
+        _wake_event.clear()
         while time.time() < end_time and not _stop.is_set():
-            await asyncio.sleep(min(5.0, max(0.5, end_time - time.time())))
+            step = min(5.0, max(0.5, end_time - time.time()))
+            try:
+                await asyncio.wait_for(_wake_event.wait(), timeout=step)
+                _wake_event.clear()
+                break
+            except asyncio.TimeoutError:
+                pass
             _last_cycle_progress = time.time()
 
 
@@ -1476,22 +1489,24 @@ async def shutdown() -> None:
         _task.cancel()
 
 
+def _check_cdp_port(port: int) -> bool:
+    try:
+        try:
+            return bool(_cdp_ready(port))
+        except TypeError:
+            return bool(_cdp_ready())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 @app.get("/healthz")
 def healthz() -> dict[str, Any]:
-    targets = get_active_targets()
-    ports = sorted(set(t["cdp_port"] for t in targets)) or [9224]
-    port_statuses: dict[str, bool] = {}
-    for p in ports:
-        try:
-            try:
-                status = _cdp_ready(p)
-            except TypeError:
-                status = _cdp_ready()
-        except Exception:
-            status = False
-        port_statuses[str(p)] = status
+    instances = get_browser_instances()
+    enabled_ports = sorted(int(inst["port"]) for inst in instances if inst.get("enabled", True))
+    disabled_ports = sorted(int(inst["port"]) for inst in instances if not inst.get("enabled", True))
+    port_statuses: dict[str, bool] = {str(p): _check_cdp_port(p) for p in enabled_ports}
 
-    cdp_ready = all(port_statuses.values()) if port_statuses else False
+    cdp_ready = all(port_statuses.values()) if enabled_ports else True
     task_alive = True
     task_stalled = False
     task_error: str | None = None
@@ -1517,6 +1532,7 @@ def healthz() -> dict[str, Any]:
         "attach_enabled": ENABLE_FILE.exists(),
         "browser_cdp": cdp_ready,
         "browser_cdp_ports": port_statuses,
+        "disabled_browser_ports": [str(p) for p in disabled_ports],
         "task_alive": task_alive,
         "task_stalled": task_stalled,
         "db": str(DB_PATH),
@@ -1532,16 +1548,176 @@ def healthz() -> dict[str, Any]:
 
 
 @app.post("/v1/monitor/enable")
+@app.post("/v1/quota/monitor/enable")
 def enable_monitor() -> dict[str, Any]:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     ENABLE_FILE.touch()
+    _wake_event.set()
     return {"ok": True, "attach_enabled": True}
 
 
 @app.post("/v1/monitor/disable")
+@app.post("/v1/quota/monitor/disable")
 def disable_monitor() -> dict[str, Any]:
     ENABLE_FILE.unlink(missing_ok=True)
     return {"ok": True, "attach_enabled": False}
+
+
+def _build_control_snapshot() -> dict[str, Any]:
+    """汇总全局采集开关、各浏览器容器实例及各监控目标的统一控制状态。"""
+    all_targets, _, instances, _ = resolve_runtime_topology(data_dir=DATA_DIR, profile_dir=str(PROFILE_DIR))
+    latest_by_provider: dict[str, tuple[str, str]] = {}
+    if DB_PATH.is_file():
+        conn = _db()
+        try:
+            rows = conn.execute(
+                "SELECT provider, status, captured_at FROM captures "
+                "WHERE id IN (SELECT MAX(id) FROM captures GROUP BY provider)"
+            ).fetchall()
+            for row in rows:
+                latest_by_provider[str(row["provider"])] = (str(row["status"]), str(row["captured_at"]))
+        finally:
+            conn.close()
+
+    enriched_targets: list[dict[str, Any]] = []
+    for t in all_targets:
+        latest_status, latest_captured_at = latest_by_provider.get(t["id"], (None, None))
+        enriched_targets.append({
+            "id": t["id"],
+            "kind": t["kind"],
+            "name": t["name"],
+            "icon": t.get("icon", "•"),
+            "cdp_port": t["cdp_port"],
+            "url": t.get("url", ""),
+            "enabled": bool(t.get("enabled", True)),
+            "config_enabled": bool(t.get("config_enabled", True)),
+            "browser_enabled": bool(t.get("browser_enabled", True)),
+            "effective_enabled": bool(t.get("effective_enabled", True)),
+            "has_override": bool(t.get("has_override", False)),
+            "latest_status": latest_status,
+            "latest_captured_at": latest_captured_at,
+        })
+
+    enriched_browsers: list[dict[str, Any]] = []
+    for inst in instances:
+        port = int(inst["port"])
+        cdp_ready = _check_cdp_port(port) if inst.get("enabled", True) else False
+        running = cdp_ready or is_browser_running(port)
+        enriched_browsers.append({
+            **inst,
+            "running": running,
+            "cdp_ready": cdp_ready,
+        })
+
+    return {
+        "attach_enabled": ENABLE_FILE.exists(),
+        "targets": enriched_targets,
+        "browsers": enriched_browsers,
+        "generated_at": _utc_now(),
+    }
+
+
+@app.get("/v1/quota/control")
+def get_control_status() -> dict[str, Any]:
+    return _build_control_snapshot()
+
+
+def _set_target_enabled(target_id: str, enabled: bool) -> dict[str, Any]:
+    all_targets = get_all_targets()
+    target = next((t for t in all_targets if t["id"] == target_id), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"unknown target: {target_id}")
+
+    state = load_control_state(_control_state_path())
+    state["targets"][target_id] = enabled
+    save_control_state(_control_state_path(), state)
+
+    closed_tabs = 0
+    if not enabled:
+        port = int(target["cdp_port"])
+        remaining_active = [
+            t for t in get_active_targets()
+            if int(t["cdp_port"]) == port and t["id"] != target_id
+        ]
+        active_kinds = {str(t["kind"]) for t in remaining_active}
+        closed_tabs = close_target_tabs_via_cdp(port, target, active_kinds_on_port=active_kinds)
+    else:
+        _wake_event.set()
+
+    return {
+        "ok": True,
+        "target_id": target_id,
+        "enabled": enabled,
+        "closed_tabs": closed_tabs,
+        "control": _build_control_snapshot(),
+    }
+
+
+@app.post("/v1/quota/targets/{target_id}/enable")
+def enable_target(target_id: str) -> dict[str, Any]:
+    return _set_target_enabled(target_id, True)
+
+
+@app.post("/v1/quota/targets/{target_id}/disable")
+def disable_target(target_id: str) -> dict[str, Any]:
+    return _set_target_enabled(target_id, False)
+
+
+def _set_browser_enabled(port: int, enabled: bool) -> dict[str, Any]:
+    instances = get_browser_instances()
+    target_inst = next((inst for inst in instances if int(inst["port"]) == int(port)), None)
+    if target_inst is None:
+        raise HTTPException(status_code=404, detail=f"unknown browser port: {port}")
+
+    state = load_control_state(_control_state_path())
+    state["browsers"][str(port)] = enabled
+    save_control_state(_control_state_path(), state)
+
+    if enabled:
+        refreshed = next(
+            (inst for inst in get_browser_instances() if int(inst["port"]) == int(port)),
+            target_inst,
+        )
+        try:
+            action = start_browser_instance(refreshed)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        _wake_event.set()
+    else:
+        action = stop_browser_instance(port)
+
+    return {
+        "ok": True,
+        "port": port,
+        "enabled": enabled,
+        "action": action,
+        "control": _build_control_snapshot(),
+    }
+
+
+@app.post("/v1/quota/browsers/{port}/enable")
+def enable_browser(port: int) -> dict[str, Any]:
+    return _set_browser_enabled(port, True)
+
+
+@app.post("/v1/quota/browsers/{port}/disable")
+def disable_browser(port: int) -> dict[str, Any]:
+    return _set_browser_enabled(port, False)
+
+
+@app.post("/v1/quota/control/reset")
+def reset_control_overrides() -> dict[str, Any]:
+    save_control_state(_control_state_path(), {"targets": {}, "browsers": {}})
+    _wake_event.set()
+    return {"ok": True, "control": _build_control_snapshot()}
+
+
+@app.get("/manage", response_class=HTMLResponse)
+@app.get("/v1/quota/manage", response_class=HTMLResponse)
+def manage_page() -> HTMLResponse:
+    if not MANAGE_HTML_PATH.is_file():
+        raise HTTPException(status_code=404, detail="manage page not found")
+    return HTMLResponse(content=MANAGE_HTML_PATH.read_text(encoding="utf-8"))
 
 
 def _quota_public(fields: dict[str, Any]) -> dict[str, Any]:
@@ -1582,67 +1758,74 @@ def _shot_url(row: Any) -> str | None:
     return f"{PUBLIC_API_PREFIX}/captures/{row['id']}/screenshot"
 
 
+def _serialize_capture_row(row: Any, *, include_text: bool = False) -> dict[str, Any]:
+    fields = json.loads(row["fields_json"] or "{}")
+    public = _quota_public(fields)
+    label_info = _provider_label(row["provider"])
+    shot = _shot_url(row)
+    item_data: dict[str, Any] = {
+        "id": row["id"],
+        "provider": row["provider"],
+        "captured_at": row["captured_at"],
+        "status": row["status"],
+        "used": fields.get("used"),
+        "remaining": fields.get("remaining"),
+        "unit": "%" if any("%" in str(v) for v in fields.values()) else "",
+        "window": fields.get("window", ""),
+        "reset_at": fields.get("reset_at"),
+        "screenshot_url": shot,
+        "confidence": row["confidence"],
+        "error": row["error"],
+        "label": label_info.get("name", row["provider"]),
+        "icon": label_info.get("icon", "•"),
+        "color": label_info.get("color", "grey"),
+        "fields": fields,
+    }
+    if include_text:
+        item_data["screenshot_captured_at"] = row["captured_at"]
+        item_data["text"] = row["text"]
+    item_data.update(public)
+    item_data["card"] = build_quota_card(item_data)
+    return item_data
+
+
+def _disabled_target_ids() -> set[str]:
+    return {t["id"] for t in get_all_targets() if not t.get("effective_enabled", True)}
+
+
 @app.get("/v1/quota/latest")
-def latest() -> dict[str, Any]:
+def latest(include_disabled: bool = False) -> dict[str, Any]:
     conn = _db()
     rows = conn.execute("SELECT * FROM captures WHERE id IN (SELECT MAX(id) FROM captures GROUP BY provider)").fetchall()
     conn.close()
+    disabled_ids = set() if include_disabled else _disabled_target_ids()
     providers: dict[str, Any] = {}
     for row in rows:
-        fields = json.loads(row["fields_json"] or "{}")
-        public = _quota_public(fields)
-        label_info = _provider_label(row["provider"])
-        shot = _shot_url(row)
-        item_data = {
-            "id": row["id"], "provider": row["provider"], "status": row["status"], "used": fields.get("used"),
-            "remaining": fields.get("remaining"), "unit": "%" if any("%" in str(v) for v in fields.values()) else "",
-            "window": fields.get("window", ""), "reset_at": fields.get("reset_at"),
-            "screenshot_url": shot,
-            "screenshot_captured_at": row["captured_at"], "confidence": row["confidence"],
-            "text": row["text"], "error": row["error"],
-            "label": label_info.get("name", row["provider"]),
-            "icon": label_info.get("icon", "•"),
-            "color": label_info.get("color", "grey"),
-            "fields": fields, "captured_at": row["captured_at"],
-        }
-        item_data.update(public)
-        item_data["card"] = build_quota_card(item_data)
-        providers[row["provider"]] = item_data
-    active_ids = [t["id"] for t in get_active_targets()]
+        if row["provider"] in disabled_ids:
+            continue
+        providers[row["provider"]] = _serialize_capture_row(row, include_text=True)
+    targets = get_all_targets() if include_disabled else get_active_targets()
+    active_ids = [t["id"] for t in targets]
     return {"providers": providers, "provider_order": active_ids, "generated_at": _utc_now()}
 
 
 @app.get("/v1/quota/history")
-def history(limit: int = 100) -> dict[str, Any]:
+def history(limit: int = 100, include_disabled: bool = False) -> dict[str, Any]:
     limit = max(1, min(limit, 500))
     conn = _db()
     rows = conn.execute("SELECT * FROM captures ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
     conn.close()
-    active_ids = [t["id"] for t in get_active_targets()]
+    disabled_ids = set() if include_disabled else _disabled_target_ids()
+    targets = get_all_targets() if include_disabled else get_active_targets()
+    active_ids = [t["id"] for t in targets]
     result: dict[str, list[dict[str, Any]]] = {name: [] for name in active_ids}
     for name in PROVIDERS:
-        if name not in result:
+        if name not in result and name not in disabled_ids:
             result[name] = []
     for row in rows:
-        fields = json.loads(row["fields_json"] or "{}")
-        public = _quota_public(fields)
-        label_info = _provider_label(row["provider"])
-        shot = _shot_url(row)
-        item_data = {
-            "id": row["id"], "provider": row["provider"], "captured_at": row["captured_at"], "status": row["status"],
-            "used": fields.get("used"), "remaining": fields.get("remaining"),
-            "unit": "%" if any("%" in str(v) for v in fields.values()) else "",
-            "window": fields.get("window", ""), "reset_at": fields.get("reset_at"),
-            "screenshot_url": shot,
-            "confidence": row["confidence"], "error": row["error"],
-            "label": label_info.get("name", row["provider"]),
-            "icon": label_info.get("icon", "•"),
-            "color": label_info.get("color", "grey"),
-            "fields": fields,
-        }
-        item_data.update(public)
-        item_data["card"] = build_quota_card(item_data)
-        result.setdefault(row["provider"], []).append(item_data)
+        if row["provider"] in disabled_ids:
+            continue
+        result.setdefault(row["provider"], []).append(_serialize_capture_row(row, include_text=False))
     return {"providers": result, "provider_order": active_ids, "generated_at": _utc_now()}
 
 

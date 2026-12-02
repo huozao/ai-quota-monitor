@@ -7,8 +7,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
+from collections.abc import Iterable
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -433,6 +435,94 @@ def alertable_posts(posts: list[dict[str, Any]], now: datetime, *,
 
 # ---- 多账号与浏览器配置解析 --------------------------------------------------
 
+def parse_bool_flag(raw: Any, default: bool = True) -> bool:
+    """解析常见布尔环境变量或配置值。"""
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    text = str(raw).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def env_flag(name: str, default: bool = True) -> bool:
+    """读取布尔环境变量。"""
+    return parse_bool_flag(os.getenv(name), default)
+
+
+def parse_csv_set(raw: str | None) -> set[str]:
+    """解析逗号分隔的字符串集合。"""
+    return {item.strip() for item in str(raw or "").split(",") if item.strip()}
+
+
+def load_control_state(path: Path) -> dict[str, dict[str, bool]]:
+    """读取持久化的运行时开关覆盖状态（targets / browsers）。"""
+    empty: dict[str, dict[str, bool]] = {"targets": {}, "browsers": {}}
+    if not path.is_file():
+        return empty
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return empty
+    if not isinstance(data, dict):
+        return empty
+    result: dict[str, dict[str, bool]] = {"targets": {}, "browsers": {}}
+    for section in ("targets", "browsers"):
+        raw_sec = data.get(section)
+        if isinstance(raw_sec, dict):
+            for k, v in raw_sec.items():
+                key = str(k).strip()
+                if key and isinstance(v, bool):
+                    result[section][key] = v
+    return result
+
+
+def save_control_state(path: Path, state: dict[str, dict[str, bool]]) -> None:
+    """原子写入运行时开关覆盖状态。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    normalized = {
+        "targets": {str(k): bool(v) for k, v in (state.get("targets") or {}).items()},
+        "browsers": {str(k): bool(v) for k, v in (state.get("browsers") or {}).items()},
+    }
+    tmp_path = path.with_suffix(f"{path.suffix}.tmp")
+    tmp_path.write_text(json.dumps(normalized, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+def _apply_target_states(
+    targets: list[dict[str, Any]],
+    *,
+    include_codex: bool = True,
+    include_claude: bool = True,
+    include_x: bool = True,
+    disabled_targets: Iterable[str] | None = None,
+    target_overrides: dict[str, bool] | None = None,
+    include_disabled: bool = False,
+) -> list[dict[str, Any]]:
+    disabled_set = {str(x).strip() for x in (disabled_targets or ()) if str(x).strip()}
+    overrides = {str(k).strip(): bool(v) for k, v in (target_overrides or {}).items()}
+    kind_defaults = {"codex": include_codex, "claude": include_claude, "x": include_x}
+    final: list[dict[str, Any]] = []
+    for item in targets:
+        acc = dict(item)
+        acc_id = str(acc["id"])
+        kind = str(acc.get("kind") or provider_kind(acc_id))
+        base_enabled = parse_bool_flag(acc.get("enabled"), True)
+        kind_enabled = kind_defaults.get(kind, True)
+        config_enabled = base_enabled and kind_enabled and (acc_id not in disabled_set)
+        has_override = acc_id in overrides
+        enabled = overrides[acc_id] if has_override else config_enabled
+        acc["config_enabled"] = config_enabled
+        acc["has_override"] = has_override
+        acc["enabled"] = enabled
+        if include_disabled or enabled:
+            final.append(acc)
+    return final
+
 def provider_kind(provider: str) -> str:
     """归一化 provider 标识为基础平台类型 ('codex', 'claude', 或 'x')。"""
     lowered = str(provider or "").lower().strip()
@@ -529,6 +619,12 @@ def resolve_accounts(
     raw_codex_accounts: str | None = None,
     x_account: str | None = None,
     include_claude: bool = True,
+    *,
+    include_codex: bool = True,
+    include_x: bool = True,
+    disabled_targets: Iterable[str] | None = None,
+    target_overrides: dict[str, bool] | None = None,
+    include_disabled: bool = False,
 ) -> list[dict[str, Any]]:
     """解析完整的采集目标账号列表，保持对单账号部署的 100% 向后兼容。"""
     if raw_accounts and raw_accounts.strip():
@@ -564,9 +660,18 @@ def resolve_accounts(
                             "icon": icon,
                             "color": color,
                             "tag_color": tag_color,
+                            "enabled": parse_bool_flag(item.get("enabled"), True),
                         })
                     if results:
-                        return results
+                        return _apply_target_states(
+                            results,
+                            include_codex=include_codex,
+                            include_claude=include_claude,
+                            include_x=include_x,
+                            disabled_targets=disabled_targets,
+                            target_overrides=target_overrides,
+                            include_disabled=include_disabled,
+                        )
             except json.JSONDecodeError:
                 pass
 
@@ -607,18 +712,17 @@ def resolve_accounts(
 
     results = list(codex_targets)
 
-    if include_claude:
-        results.append({
-            "id": "claude",
-            "kind": "claude",
-            "name": "Claude",
-            "cdp_port": 9224,
-            "cdp_url": "http://127.0.0.1:9224",
-            "url": "https://claude.ai/settings/usage",
-            "icon": "✴️",
-            "color": "orange",
-            "tag_color": "orange",
-        })
+    results.append({
+        "id": "claude",
+        "kind": "claude",
+        "name": "Claude",
+        "cdp_port": 9224,
+        "cdp_url": "http://127.0.0.1:9224",
+        "url": "https://claude.ai/settings/usage",
+        "icon": "✴️",
+        "color": "orange",
+        "tag_color": "orange",
+    })
 
     x_clean = str(x_account or "").strip().lstrip("@")
     if x_clean:
@@ -634,11 +738,27 @@ def resolve_accounts(
             "tag_color": "orange",
         })
 
-    return results
+    return _apply_target_states(
+        results,
+        include_codex=include_codex,
+        include_claude=include_claude,
+        include_x=include_x,
+        disabled_targets=disabled_targets,
+        target_overrides=target_overrides,
+        include_disabled=include_disabled,
+    )
 
 
-def get_chrome_instances(accounts: list[dict[str, Any]], profile_root: str = "/app/quota_browser_data") -> list[dict[str, Any]]:
-    """根据账号的 CDP 端口列表生成 Chrome 进程启动参数。"""
+def get_chrome_instances(
+    accounts: list[dict[str, Any]],
+    profile_root: str = "/app/quota_browser_data",
+    *,
+    disabled_ports: Iterable[int | str] | None = None,
+    browser_overrides: dict[str, bool] | None = None,
+) -> list[dict[str, Any]]:
+    """根据账号的 CDP 端口列表生成 Chrome 进程启动参数与实例元信息。"""
+    disabled_port_set = {str(p).strip() for p in (disabled_ports or ()) if str(p).strip()}
+    overrides = {str(k).strip(): bool(v) for k, v in (browser_overrides or {}).items()}
     ports: list[int] = []
     accounts_by_port: dict[int, list[dict[str, Any]]] = {}
     for acc in accounts:
@@ -666,9 +786,10 @@ def get_chrome_instances(accounts: list[dict[str, Any]], profile_root: str = "/a
             pos = f"{(idx * 680) % 1360},0"
             size = "680,768"
 
+        active_accs = [acc for acc in accs if acc.get("enabled", True)]
         urls: list[str] = []
         kinds_seen: set[str] = set()
-        for acc in accs:
+        for acc in active_accs:
             k = acc["kind"]
             if k in kinds_seen:
                 continue
@@ -679,15 +800,28 @@ def get_chrome_instances(accounts: list[dict[str, Any]], profile_root: str = "/a
                 urls.append("https://claude.ai/")
             elif k == "x":
                 urls.append(acc["url"])
+            elif acc.get("url"):
+                urls.append(acc["url"])
         if not urls:
-            urls = ["https://chatgpt.com/codex"]
+            urls = ["about:blank"]
+
+        port_key = str(port)
+        config_enabled = port_key not in disabled_port_set
+        has_override = port_key in overrides
+        enabled = overrides[port_key] if has_override else config_enabled
 
         instances.append({
             "port": port,
+            "cdp_url": f"http://127.0.0.1:{port}",
             "profile_dir": profile_dir,
             "pos": pos,
             "size": size,
             "urls": urls,
+            "enabled": enabled,
+            "config_enabled": config_enabled,
+            "has_override": has_override,
+            "target_ids": [acc["id"] for acc in accs],
+            "active_target_ids": [acc["id"] for acc in active_accs],
         })
 
     return instances

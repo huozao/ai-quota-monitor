@@ -8,11 +8,13 @@ to standalone clones; a private parent workspace is not required for local work.
 
 - [README.md](README.md): purpose, security boundary, retention, and local setup.
 - [docs/deployment-webdock2.md](docs/deployment-webdock2.md): webdock2 host topology, multi-account config, and recovery runbook.
-- `quota_monitor/core.py`: reset parsing, normalization, event deduplication, and watch filters.
+- `quota_monitor/core.py`: reset parsing, normalization, event deduplication, account resolution, and watch filters.
+- `quota_monitor/browser.py`: Chrome CDP instance lifecycle management (start, stop/offline, profile preparation, tab cleanup).
 - `quota_monitor/translate.py`: watch post Chinese translation via Google Translate with cache and proxy.
 - `quota_monitor/chart.py`: weekly remaining limit trend chart generation (Pillow) with reset jump detection.
-- `quota_monitor/app.py`: API, collection lifecycle, capture evidence, storage, and retention.
-- `tests/`: parser, capture, retention, watch, and translation regression tests.
+- `quota_monitor/app.py`: API, collection lifecycle, unified control endpoints, capture evidence, storage, and retention.
+- `quota_monitor/manage.html`: built-in unified switch management UI (`/manage`, `/v1/quota/manage`).
+- `tests/`: parser, capture, control, retention, watch, and translation regression tests.
 - `docker-compose.yml`, `Dockerfile`, `docker/quota-entrypoint.sh`: generic runtime examples.
 
 ## Boundaries
