@@ -314,6 +314,7 @@ def test_unified_control_endpoints_targets_browsers_and_manage_page(tmp_path: Pa
         "/v1/quota/manage",
         "/v1/quota/control",
         "/v1/quota/control/reset",
+        "/v1/quota/collect",
         "/v1/quota/targets/x",
         "/v1/quota/targets/{target_id}",
         "/v1/quota/targets/{target_id}/enable",

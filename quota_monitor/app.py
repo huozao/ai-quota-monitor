@@ -106,10 +106,19 @@ X_SCREENSHOT_MAX_HEIGHT_PX = 3000
 
 app = FastAPI(title="quota-monitor", version="0.1.0")
 _task: asyncio.Task[None] | None = None
+_main_loop: asyncio.AbstractEventLoop | None = None
 _stop = asyncio.Event()
 _wake_event = asyncio.Event()
 _last_cycle_progress: float = 0.0
 MANAGE_HTML_PATH = Path(__file__).with_name("manage.html")
+
+
+def _trigger_wake() -> None:
+    """线程安全地唤醒后台采集循环（兼容同步路由线程池调用）。"""
+    if _main_loop is not None and not _main_loop.is_closed():
+        _main_loop.call_soon_threadsafe(_wake_event.set)
+    else:
+        _wake_event.set()
 
 
 def _setup_subreaper() -> None:
@@ -1308,10 +1317,20 @@ def _find_page(pages: list[Any], target: dict[str, Any] | str) -> Any | None:
 async def _run() -> None:
     global _last_cycle_progress
     # 关键安全边界：在 ATTACH_ENABLED 出现前，浏览器存在但 Playwright/CDP 不接管。
+    # 首次启动等待 Chrome CDP 端口就绪（最多 15s），避免第 0 秒 ECONNREFUSED 导致空等一整轮周期。
+    for _ in range(30):
+        if _stop.is_set():
+            return
+        enabled_ports = [int(i["port"]) for i in get_browser_instances() if i.get("enabled", True)]
+        if not enabled_ports or all(_check_cdp_port(p) for p in enabled_ports):
+            break
+        await asyncio.sleep(0.5)
+
     while not _stop.is_set():
         if not ENABLE_FILE.exists():
             await asyncio.sleep(5)
             continue
+        _wake_event.clear()
         _last_cycle_progress = time.time()
         reap_zombies()
         try:
@@ -1391,8 +1410,10 @@ async def _run() -> None:
 
         delay = random.uniform(POLL_MIN, POLL_MAX) * 60
         end_time = time.time() + delay
-        _wake_event.clear()
         while time.time() < end_time and not _stop.is_set():
+            if _wake_event.is_set():
+                _wake_event.clear()
+                break
             step = min(5.0, max(0.5, end_time - time.time()))
             try:
                 await asyncio.wait_for(_wake_event.wait(), timeout=step)
@@ -1511,7 +1532,8 @@ async def _maybe_daily_report(captured: list[dict[str, Any]]) -> None:
 
 @app.on_event("startup")
 async def startup() -> None:
-    global _task
+    global _task, _main_loop
+    _main_loop = asyncio.get_running_loop()
     _stop.clear()
     _task = asyncio.create_task(_run())
 
@@ -1586,7 +1608,7 @@ def healthz() -> dict[str, Any]:
 def enable_monitor() -> dict[str, Any]:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     ENABLE_FILE.touch()
-    _wake_event.set()
+    _trigger_wake()
     return {"ok": True, "attach_enabled": True}
 
 
@@ -1677,7 +1699,7 @@ def _set_target_enabled(target_id: str, enabled: bool) -> dict[str, Any]:
         active_kinds = {str(t["kind"]) for t in remaining_active}
         closed_tabs = close_target_tabs_via_cdp(port, target, active_kinds_on_port=active_kinds)
     else:
-        _wake_event.set()
+        _trigger_wake()
 
     return {
         "ok": True,
@@ -1724,7 +1746,7 @@ def add_x_watch_target(req: AddXTargetRequest) -> dict[str, Any]:
 
     state["targets"][target_id] = True
     save_control_state(_control_state_path(), state)
-    _wake_event.set()
+    _trigger_wake()
     return {
         "ok": True,
         "target_id": target_id,
@@ -1787,7 +1809,7 @@ def _set_browser_enabled(port: int, enabled: bool) -> dict[str, Any]:
             action = start_browser_instance(refreshed)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
-        _wake_event.set()
+        _trigger_wake()
     else:
         action = stop_browser_instance(port)
 
@@ -1817,8 +1839,15 @@ def reset_control_overrides() -> dict[str, Any]:
         _control_state_path(),
         {"targets": {}, "browsers": {}, "extra_targets": state.get("extra_targets") or []},
     )
-    _wake_event.set()
+    _trigger_wake()
     return {"ok": True, "control": _build_control_snapshot()}
+
+
+@app.post("/v1/quota/collect")
+def trigger_collect_now() -> dict[str, Any]:
+    """立即唤醒后台采集循环执行新一轮采集。"""
+    _trigger_wake()
+    return {"ok": True, "attach_enabled": ENABLE_FILE.exists()}
 
 
 @app.get("/manage", response_class=HTMLResponse)

@@ -180,6 +180,7 @@
         <p>控制全局采集、每个浏览器容器实例及每个账号 / 观察位功能的启停与下线</p>
       </div>
       <div class="toolbar-actions">
+        <button type="button" class="btn-on" id="btn-collect">立即采集</button>
         <button type="button" id="btn-refresh">刷新状态</button>
         <button type="button" id="btn-reset">恢复环境默认</button>
         <a href="/console/quota/" id="link-console">查看额度看板 →</a>
@@ -480,6 +481,19 @@
         handleInput.value = '';
         nameInput.value = '';
         showToast(`已添加观察位 ${resp.target.name}`);
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    };
+
+    document.getElementById('btn-collect').onclick = async () => {
+      const btn = document.getElementById('btn-collect');
+      btn.disabled = true;
+      try {
+        await apiCall('/collect', 'POST');
+        showToast('已触发新一轮采集，稍后刷新查看最新结果');
       } catch (err) {
         showToast(err.message, true);
       } finally {
