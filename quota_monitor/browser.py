@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -33,13 +34,13 @@ def resolve_runtime_topology(
     *,
     data_dir: Path | None = None,
     profile_dir: str | None = None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, bool]]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """解析完整目标列表、有效活跃目标、浏览器实例及持久化覆盖状态。"""
     resolved_data_dir = data_dir or Path(os.getenv("QUOTA_DATA_DIR", "/app/quota_data"))
     resolved_profile_dir = profile_dir or os.getenv("QUOTA_PROFILE_DIR", "/app/quota_browser_data")
     state = load_control_state(resolved_data_dir / "control_state.json")
 
-    x_account = os.getenv("QUOTA_X_ACCOUNT", "thsottiaux").strip().lstrip("@")
+    x_account = os.getenv("QUOTA_X_ACCOUNTS") or os.getenv("QUOTA_X_ACCOUNT", "thsottiaux")
     all_targets = resolve_accounts(
         raw_accounts=os.getenv("QUOTA_ACCOUNTS"),
         raw_codex_accounts=os.getenv("QUOTA_CODEX_ACCOUNTS"),
@@ -49,6 +50,7 @@ def resolve_runtime_topology(
         include_x=env_flag("QUOTA_X_ENABLED", True),
         disabled_targets=parse_csv_set(os.getenv("QUOTA_DISABLED_TARGETS")),
         target_overrides=state.get("targets"),
+        extra_targets=state.get("extra_targets"),
         include_disabled=True,
     )
 
@@ -264,6 +266,18 @@ def stop_browser_instance(
     return {"port": port, "running": False, "stopped_pids": pids}
 
 
+def _x_target_handle(target: dict[str, Any] | str) -> str:
+    if isinstance(target, dict):
+        if target.get("account"):
+            return str(target["account"]).strip().lstrip("@")
+        provider = str(target.get("id") or "")
+    else:
+        provider = str(target)
+    if provider.lower().startswith("x-"):
+        return provider[2:].strip().lstrip("@")
+    return ""
+
+
 def url_matches_target(url: str, target: dict[str, Any] | str) -> bool:
     """判断标签页 URL 是否归属指定监控目标。"""
     if isinstance(target, str):
@@ -277,6 +291,9 @@ def url_matches_target(url: str, target: dict[str, Any] | str) -> bool:
     if "about:blank" in lowered:
         return f"quota-target={provider.lower()}" in lowered
     if kind == "x":
+        handle = _x_target_handle(target).lower()
+        if handle:
+            return bool(re.search(rf"x\.com/{re.escape(handle)}(?:$|[/?#])", lowered))
         return "x.com/" in lowered
     if kind == "codex":
         return "codex" in lowered or "chatgpt.com" in lowered
@@ -318,6 +335,8 @@ def close_target_tabs_via_cdp(
         should_close = False
         if "about:blank" in lowered:
             should_close = target_anchor in lowered
+        elif kind == "x" and _x_target_handle(target):
+            should_close = url_matches_target(tab_url, target)
         elif kind not in active_kinds and url_matches_target(tab_url, target):
             should_close = True
         if not should_close:

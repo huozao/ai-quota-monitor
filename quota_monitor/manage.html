@@ -137,6 +137,23 @@
       gap: 14px;
       flex-wrap: wrap;
     }
+    .add-x-form {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+      margin-bottom: 14px;
+    }
+    .add-x-form input, .add-x-form select {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      color: var(--text);
+      padding: 7px 10px;
+      font-size: .84rem;
+    }
+    .add-x-form input { min-width: 190px; }
+    .btn-group { display: flex; gap: 6px; align-items: center; }
     .toast {
       position: fixed;
       right: 18px;
@@ -191,6 +208,12 @@
 
     <section class="panel">
       <h2>账号与功能监控目标</h2>
+      <form class="add-x-form" id="add-x-form">
+        <input type="text" id="x-handle" placeholder="X 账号或主页链接（如 @_mohansolo）" required>
+        <input type="text" id="x-name" placeholder="可选备注（如 Varun Mohan (AGY)）">
+        <select id="x-port" aria-label="绑定浏览器"></select>
+        <button type="submit" class="btn-on" id="btn-add-x">+ 添加 X 观察位</button>
+      </form>
       <div class="grid" id="targets-grid">
         <div class="item"><div class="item-sub">读取中…</div></div>
       </div>
@@ -237,12 +260,14 @@
       return Number.isNaN(d.valueOf()) ? String(v) : d.toLocaleString('zh-CN', { hour12: false });
     }
 
-    async function apiCall(path, method = 'GET') {
-      const res = await fetch(`${API_BASE}${path}`, {
-        method,
-        credentials: 'same-origin',
-        headers: { Accept: 'application/json' },
-      });
+    async function apiCall(path, method = 'GET', body = null) {
+      const headers = { Accept: 'application/json' };
+      const init = { method, credentials: 'same-origin', headers };
+      if (body !== null) {
+        headers['Content-Type'] = 'application/json';
+        init.body = JSON.stringify(body);
+      }
+      const res = await fetch(`${API_BASE}${path}`, init);
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         const msg = data.detail || `请求失败 (${res.status})`;
@@ -272,12 +297,23 @@
 
       // 2. 浏览器容器实例
       const browsersGrid = document.getElementById('browsers-grid');
+      const portSelect = document.getElementById('x-port');
+      const prevPort = portSelect.value;
       browsersGrid.replaceChildren();
+      portSelect.replaceChildren();
       const browsers = Array.isArray(state.browsers) ? state.browsers : [];
       if (!browsers.length) {
         browsersGrid.append(el('div', 'item', '未配置浏览器实例'));
+        const opt = document.createElement('option');
+        opt.value = '9224';
+        opt.textContent = 'Chrome #9224';
+        portSelect.append(opt);
       } else {
         browsers.forEach((b) => {
+          const opt = document.createElement('option');
+          opt.value = String(b.port);
+          opt.textContent = `Chrome #${b.port}`;
+          portSelect.append(opt);
           const card = el('article', 'item');
           const head = el('div', 'item-head');
           const titleBox = el('div');
@@ -332,6 +368,9 @@
           card.append(actions);
           browsersGrid.append(card);
         });
+        if (prevPort && [...portSelect.options].some((o) => o.value === prevPort)) {
+          portSelect.value = prevPort;
+        }
       }
 
       // 3. 账号与功能开关
@@ -366,12 +405,15 @@
           const statusLine = el('div');
           statusLine.textContent = `最近采集: ${latestStatus} · ${fmtTime(t.latest_captured_at)}`;
           const srcLine = el('div');
-          srcLine.textContent = t.has_override ? '配置来源: 运行时开关覆盖' : '配置来源: 环境变量默认';
+          srcLine.textContent = t.is_custom
+            ? '配置来源: 动态添加的观察位'
+            : (t.has_override ? '配置来源: 运行时开关覆盖' : '配置来源: 环境变量默认');
           meta.append(statusLine, srcLine);
           card.append(meta);
 
           const actions = el('div', 'item-actions');
           actions.append(el('span', 'item-sub', t.kind || 'target'));
+          const btnGroup = el('div', 'btn-group');
           const btn = el('button', t.enabled ? 'btn-off' : 'btn-on', t.enabled ? '关闭监控' : '开启监控');
           btn.type = 'button';
           btn.onclick = async () => {
@@ -386,7 +428,24 @@
               btn.disabled = false;
             }
           };
-          actions.append(btn);
+          btnGroup.append(btn);
+          if (t.is_custom) {
+            const delBtn = el('button', 'btn-off', '删除');
+            delBtn.type = 'button';
+            delBtn.onclick = async () => {
+              delBtn.disabled = true;
+              try {
+                const resp = await apiCall(`/targets/${encodeURIComponent(t.id)}`, 'DELETE');
+                renderState(resp.control);
+                showToast(`已移除 ${t.name || t.id}`);
+              } catch (err) {
+                showToast(err.message, true);
+                delBtn.disabled = false;
+              }
+            };
+            btnGroup.append(delBtn);
+          }
+          actions.append(btnGroup);
           card.append(actions);
           targetsGrid.append(card);
         });
@@ -401,6 +460,32 @@
         showToast(err.message, true);
       }
     }
+
+    document.getElementById('add-x-form').onsubmit = async (e) => {
+      e.preventDefault();
+      const handleInput = document.getElementById('x-handle');
+      const nameInput = document.getElementById('x-name');
+      const portSelect = document.getElementById('x-port');
+      const btn = document.getElementById('btn-add-x');
+      const handle = handleInput.value.trim();
+      if (!handle) return;
+      btn.disabled = true;
+      try {
+        const resp = await apiCall('/targets/x', 'POST', {
+          handle,
+          name: nameInput.value.trim(),
+          cdp_port: Number(portSelect.value || 9224),
+        });
+        renderState(resp.control);
+        handleInput.value = '';
+        nameInput.value = '';
+        showToast(`已添加观察位 ${resp.target.name}`);
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    };
 
     document.getElementById('btn-refresh').onclick = loadControl;
     document.getElementById('btn-global-toggle').onclick = async () => {

@@ -459,9 +459,62 @@ def parse_csv_set(raw: str | None) -> set[str]:
     return {item.strip() for item in str(raw or "").split(",") if item.strip()}
 
 
-def load_control_state(path: Path) -> dict[str, dict[str, bool]]:
-    """读取持久化的运行时开关覆盖状态（targets / browsers）。"""
-    empty: dict[str, dict[str, bool]] = {"targets": {}, "browsers": {}}
+def normalize_x_handle(raw: str | None) -> str:
+    """将 X 用户名或个人主页 URL 归一化为纯 handle（不含 @）。"""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    match = re.match(r"^https?://(?:www\.)?(?:x|twitter)\.com/([^/?#]+)", text, flags=re.I)
+    if match:
+        text = match.group(1)
+    return text.strip().lstrip("@")
+
+
+def parse_x_accounts(raw: str | None) -> list[str]:
+    """解析逗号分隔的多个 X 观察位账号，按出现顺序去重。"""
+    seen: set[str] = set()
+    handles: list[str] = []
+    for entry in str(raw or "").split(","):
+        handle = normalize_x_handle(entry)
+        if not handle:
+            continue
+        key = handle.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        handles.append(handle)
+    return handles
+
+
+def make_x_target(
+    handle: str,
+    *,
+    port: int = 9224,
+    name: str = "",
+    is_custom: bool = False,
+) -> dict[str, Any]:
+    """构造 X 观察位目标字典。"""
+    clean = normalize_x_handle(handle)
+    target: dict[str, Any] = {
+        "id": f"x-{clean}",
+        "kind": "x",
+        "account": clean,
+        "name": name.strip() or f"@{clean}",
+        "cdp_port": int(port or 9224),
+        "cdp_url": f"http://127.0.0.1:{int(port or 9224)}",
+        "url": f"https://x.com/{clean}",
+        "icon": "📣",
+        "color": "wathet",
+        "tag_color": "orange",
+    }
+    if is_custom:
+        target["is_custom"] = True
+    return target
+
+
+def load_control_state(path: Path) -> dict[str, Any]:
+    """读取持久化的运行时开关与动态目标状态（targets / browsers / extra_targets）。"""
+    empty: dict[str, Any] = {"targets": {}, "browsers": {}, "extra_targets": []}
     if not path.is_file():
         return empty
     try:
@@ -470,7 +523,7 @@ def load_control_state(path: Path) -> dict[str, dict[str, bool]]:
         return empty
     if not isinstance(data, dict):
         return empty
-    result: dict[str, dict[str, bool]] = {"targets": {}, "browsers": {}}
+    result: dict[str, Any] = {"targets": {}, "browsers": {}, "extra_targets": []}
     for section in ("targets", "browsers"):
         raw_sec = data.get(section)
         if isinstance(raw_sec, dict):
@@ -478,16 +531,28 @@ def load_control_state(path: Path) -> dict[str, dict[str, bool]]:
                 key = str(k).strip()
                 if key and isinstance(v, bool):
                     result[section][key] = v
+    raw_extra = data.get("extra_targets")
+    if isinstance(raw_extra, list):
+        for item in raw_extra:
+            if isinstance(item, dict) and item.get("id"):
+                result["extra_targets"].append(dict(item))
     return result
 
 
-def save_control_state(path: Path, state: dict[str, dict[str, bool]]) -> None:
-    """原子写入运行时开关覆盖状态。"""
+def save_control_state(path: Path, state: dict[str, Any]) -> None:
+    """原子写入运行时开关与动态目标状态。"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    normalized = {
+    extra_targets = [
+        dict(item)
+        for item in (state.get("extra_targets") or [])
+        if isinstance(item, dict) and item.get("id")
+    ]
+    normalized: dict[str, Any] = {
         "targets": {str(k): bool(v) for k, v in (state.get("targets") or {}).items()},
         "browsers": {str(k): bool(v) for k, v in (state.get("browsers") or {}).items()},
     }
+    if extra_targets:
+        normalized["extra_targets"] = extra_targets
     tmp_path = path.with_suffix(f"{path.suffix}.tmp")
     tmp_path.write_text(json.dumps(normalized, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp_path, path)
@@ -614,6 +679,50 @@ def parse_codex_account_entry(entry: Any, default_port: int = 9224, index: int =
     }
 
 
+def _merge_extra_targets(
+    base: list[dict[str, Any]],
+    extra_targets: Iterable[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    merged = list(base)
+    seen_ids = {str(item["id"]).lower() for item in merged}
+    for raw in extra_targets or ():
+        if not isinstance(raw, dict):
+            continue
+        kind = str(raw.get("kind") or provider_kind(str(raw.get("id") or ""))).strip()
+        if kind == "x":
+            handle = normalize_x_handle(raw.get("account") or str(raw.get("id") or "").removeprefix("x-"))
+            if not handle:
+                continue
+            item = make_x_target(
+                handle,
+                port=int(raw.get("cdp_port") or raw.get("port") or 9224),
+                name=str(raw.get("name") or ""),
+                is_custom=True,
+            )
+        else:
+            acc_id = str(raw.get("id") or "").strip()
+            if not acc_id:
+                continue
+            port = int(raw.get("cdp_port") or raw.get("port") or 9224)
+            item = {
+                "id": acc_id,
+                "kind": kind,
+                "name": str(raw.get("name") or acc_id),
+                "cdp_port": port,
+                "cdp_url": f"http://127.0.0.1:{port}",
+                "url": str(raw.get("url") or ""),
+                "icon": str(raw.get("icon") or "•"),
+                "color": str(raw.get("color") or "grey"),
+                "tag_color": str(raw.get("tag_color") or "grey"),
+                "is_custom": True,
+            }
+        if item["id"].lower() in seen_ids:
+            continue
+        seen_ids.add(item["id"].lower())
+        merged.append(item)
+    return merged
+
+
 def resolve_accounts(
     raw_accounts: str | None = None,
     raw_codex_accounts: str | None = None,
@@ -624,6 +733,7 @@ def resolve_accounts(
     include_x: bool = True,
     disabled_targets: Iterable[str] | None = None,
     target_overrides: dict[str, bool] | None = None,
+    extra_targets: Iterable[dict[str, Any]] | None = None,
     include_disabled: bool = False,
 ) -> list[dict[str, Any]]:
     """解析完整的采集目标账号列表，保持对单账号部署的 100% 向后兼容。"""
@@ -643,14 +753,20 @@ def resolve_accounts(
                         kind = str(item.get("kind") or provider_kind(acc_id))
                         port = int(item.get("port") or item.get("cdp_port") or 9224)
                         name = str(item.get("name") or acc_id)
-                        icon = str(item.get("icon") or ("֎" if kind == "codex" else ("✴️" if kind == "claude" else "•")))
-                        color = str(item.get("color") or ("blue" if kind == "codex" else ("orange" if kind == "claude" else "grey")))
-                        tag_color = str(item.get("tag_color") or color)
+                        icon = str(item.get("icon") or ("֎" if kind == "codex" else ("✴️" if kind == "claude" else ("📣" if kind == "x" else "•"))))
+                        color = str(item.get("color") or ("blue" if kind == "codex" else ("orange" if kind == "claude" else ("wathet" if kind == "x" else "grey"))))
+                        tag_color = str(item.get("tag_color") or ("orange" if kind == "x" else color))
+                        account_handle = ""
+                        if kind == "x":
+                            account_handle = normalize_x_handle(
+                                item.get("account") or item.get("url") or (acc_id[2:] if acc_id.lower().startswith("x-") else "")
+                            )
                         url = str(item.get("url") or (
                             "https://chatgpt.com/codex/cloud/settings/usage" if kind == "codex" else
-                            ("https://claude.ai/settings/usage" if kind == "claude" else "")
+                            ("https://claude.ai/settings/usage" if kind == "claude" else
+                             (f"https://x.com/{account_handle}" if kind == "x" and account_handle else ""))
                         ))
-                        results.append({
+                        row: dict[str, Any] = {
                             "id": acc_id,
                             "kind": kind,
                             "name": name,
@@ -661,8 +777,12 @@ def resolve_accounts(
                             "color": color,
                             "tag_color": tag_color,
                             "enabled": parse_bool_flag(item.get("enabled"), True),
-                        })
+                        }
+                        if account_handle:
+                            row["account"] = account_handle
+                        results.append(row)
                     if results:
+                        results = _merge_extra_targets(results, extra_targets)
                         return _apply_target_states(
                             results,
                             include_codex=include_codex,
@@ -724,19 +844,10 @@ def resolve_accounts(
         "tag_color": "orange",
     })
 
-    x_clean = str(x_account or "").strip().lstrip("@")
-    if x_clean:
-        results.append({
-            "id": f"x-{x_clean}",
-            "kind": "x",
-            "name": f"@{x_clean}",
-            "cdp_port": 9224,
-            "cdp_url": "http://127.0.0.1:9224",
-            "url": f"https://x.com/{x_clean}",
-            "icon": "📣",
-            "color": "wathet",
-            "tag_color": "orange",
-        })
+    for handle in parse_x_accounts(x_account):
+        results.append(make_x_target(handle, port=9224))
+
+    results = _merge_extra_targets(results, extra_targets)
 
     return _apply_target_states(
         results,
@@ -788,20 +899,20 @@ def get_chrome_instances(
 
         active_accs = [acc for acc in accs if acc.get("enabled", True)]
         urls: list[str] = []
-        kinds_seen: set[str] = set()
+        seen_urls: set[str] = set()
         for acc in active_accs:
             k = acc["kind"]
-            if k in kinds_seen:
-                continue
-            kinds_seen.add(k)
             if k == "codex":
-                urls.append("https://chatgpt.com/codex")
+                startup_url = "https://chatgpt.com/codex"
             elif k == "claude":
-                urls.append("https://claude.ai/")
+                startup_url = "https://claude.ai/"
             elif k == "x":
-                urls.append(acc["url"])
-            elif acc.get("url"):
-                urls.append(acc["url"])
+                startup_url = str(acc.get("url") or "")
+            else:
+                startup_url = str(acc.get("url") or "")
+            if startup_url and startup_url not in seen_urls:
+                seen_urls.add(startup_url)
+                urls.append(startup_url)
         if not urls:
             urls = ["about:blank"]
 

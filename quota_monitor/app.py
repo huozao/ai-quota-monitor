@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 from fastapi import FastAPI, HTTPException, Response
 from fastapi.responses import FileResponse, HTMLResponse
 from patchright.async_api import async_playwright
+from pydantic import BaseModel
 
 from .browser import (
     close_target_tabs_via_cdp,
@@ -39,8 +40,11 @@ from .core import (
     get_meta,
     limit_reset_candidate,
     load_control_state,
+    make_x_target,
     normalize_reset,
+    normalize_x_handle,
     is_reset_post,
+    parse_x_accounts,
     percent,
     post_id,
     pick_report_slot,
@@ -79,9 +83,10 @@ PROVIDERS = {
     "claude": "https://claude.ai/settings/usage",
 }
 
-# 额度页之外的观察位：Codex 的重置常在这个账号先放出来，比额度页早。
+# 额度页之外的观察位：支持单个或逗号分隔多个 X 账号。
 # 置空即关闭该采集。provider 名是 "x-<账号>"，与额度 provider 分开存、分开渲染。
-X_ACCOUNT = os.getenv("QUOTA_X_ACCOUNT", "thsottiaux").strip().lstrip("@")
+_X_ACCOUNTS = parse_x_accounts(os.getenv("QUOTA_X_ACCOUNTS") or os.getenv("QUOTA_X_ACCOUNT", "thsottiaux"))
+X_ACCOUNT = _X_ACCOUNTS[0] if _X_ACCOUNTS else ""
 X_PROVIDER = f"x-{X_ACCOUNT}" if X_ACCOUNT else ""
 X_URL = f"https://x.com/{X_ACCOUNT}" if X_ACCOUNT else ""
 X_POST_LIMIT = 8
@@ -426,8 +431,11 @@ async def _parse_posts(
     page: Any,
     text: str,
     known_translations: dict[str, str] | None = None,
+    *,
+    account: str = "",
 ) -> tuple[dict[str, Any], float, str]:
     """X 观察位的解析。拿不到帖子就是页面结构变了或登录态掉了，绝不当成「没有新消息」。"""
+    resolved_account = (account or X_ACCOUNT).strip().lstrip("@")
     lowered = text.lower()
     # ⚠️ 不能只靠 QUOTA_PAGE_SETTLE_SECONDS（默认 5 秒）就读。2026-09-08 生产实测 capture
     # id=249：页面文字里资料头、关注数、Posts/Replies 标签都在（登录态正常），只是时间线
@@ -460,7 +468,7 @@ async def _parse_posts(
             item["text_zh"] = await translate_text(txt)
 
     await asyncio.gather(*[_attach_meta(p) for p in posts])
-    return {"account": X_ACCOUNT, "posts": posts}, 0.9, "healthy"
+    return {"account": resolved_account, "posts": posts}, 0.9, "healthy"
 
 
 PROVIDER_LABELS = {
@@ -501,6 +509,18 @@ def get_target_by_id(provider_id: str) -> dict[str, Any] | None:
         if t["id"] == provider_id:
             return t
     return None
+
+
+def _x_handle(provider: str, fields: dict[str, Any] | None = None) -> str:
+    """提取 X 观察位对应的纯 handle（不含 @）。"""
+    if fields and fields.get("account"):
+        return str(fields["account"]).strip().lstrip("@")
+    target = get_target_by_id(provider)
+    if target and target.get("account"):
+        return str(target["account"]).strip().lstrip("@")
+    if str(provider).lower().startswith("x-"):
+        return str(provider)[2:].strip().lstrip("@")
+    return X_ACCOUNT
 
 
 def _provider_label(provider: str) -> dict[str, str]:
@@ -615,7 +635,12 @@ def build_quota_card(item: dict[str, Any]) -> dict[str, Any]:
 
     # X 观察位卡片模型
     if kind == "x" or provider == X_PROVIDER:
-        account = fields.get("account") or X_ACCOUNT
+        account = _x_handle(provider, fields)
+        raw_name = str(label.get("name") or "")
+        if raw_name and account and raw_name.lower() != f"@{account.lower()}":
+            title = raw_name if f"@{account.lower()}" in raw_name.lower() else f"{raw_name} (@{account})"
+        else:
+            title = f"@{account}" if account else raw_name
         raw_posts = fields.get("posts") or []
         posts = []
         for p in raw_posts:
@@ -629,7 +654,7 @@ def build_quota_card(item: dict[str, Any]) -> dict[str, Any]:
             "provider": provider,
             "kind": "watch",
             "icon": "🐦",
-            "title": f"@{account}" if account else label["name"],
+            "title": title,
             "status": status,
             "status_label": STATUS_LABELS.get(status, status),
             "status_color": "ok" if status == "healthy" else "warn",
@@ -933,7 +958,7 @@ async def _screenshot(page: Any, provider: str) -> tuple[Path | None, str]:
         path = SCREENSHOT_DIR / f"{provider}-{int(time.time())}.png"
         try:
             await _force_repaint(page)
-            if provider == X_PROVIDER:
+            if provider_kind(provider) == "x" or provider == X_PROVIDER:
                 clip = await _x_screenshot_clip(page)
                 if clip is None:
                     raise RuntimeError("X screenshot DOM boundary unavailable")
@@ -960,8 +985,9 @@ async def _notify_post(item: dict[str, Any], screenshot_path: Path | None) -> No
     body = item["text"].strip().replace("\n", " ")
     if len(body) > 300:
         body = body[:300] + "…"
+    handle = str(item.get("watch_account") or item.get("author") or X_ACCOUNT).strip().lstrip("@")
     segments = [
-        {"kind": "text", "text": f"**📣 @{item.get('author') or X_ACCOUNT}**　<font color='grey'>{stamp}</font>"},
+        {"kind": "text", "text": f"**📣 @{str(item.get('author') or handle).lstrip('@')}**　<font color='grey'>{stamp}</font>"},
         {"kind": "text", "text": body},
     ]
     zh_body = (item.get("text_zh") or "").strip().replace("\n", " ")
@@ -973,13 +999,13 @@ async def _notify_post(item: dict[str, Any], screenshot_path: Path | None) -> No
 
     await _notify(
         "quota.x_post",
-        f"@{X_ACCOUNT} 发布重置相关动态",
+        f"@{handle} 发布重置相关动态",
         subtitle=f"发布于 {stamp} · {TZ_LABEL}",
         level="warn",
         tags=[{"text": "重置预告", "color": "orange"}],
         segments=segments,
         screenshot_paths=[screenshot_path] if screenshot_path else [],
-        dedup_key=f"quota:x_post:{X_ACCOUNT}:{item['id']}",
+        dedup_key=f"quota:x_post:{handle}:{item['id']}",
     )
 
 
@@ -1013,7 +1039,9 @@ async def _capture(page: Any, provider: str) -> dict[str, Any]:
                             known_translations[p_txt] = p_zh
             except Exception as e:
                 LOG.debug("failed to load known translations for %s: %s", provider, e)
-            fields, confidence, status = await _parse_posts(page, text, known_translations=known_translations)
+            fields, confidence, status = await _parse_posts(
+                page, text, known_translations=known_translations, account=_x_handle(provider)
+            )
         else:
             fields, confidence, status = _parse(provider, text)
 
@@ -1117,10 +1145,11 @@ async def _capture(page: Any, provider: str) -> dict[str, Any]:
     # 观察位的告警按帖子去重：键用 status id，和额度那条重置事件走同一张表，
     # 因此过了保留期被清掉采集明细也不会重复推送。
     new_posts: list[dict[str, Any]] = []
+    watch_handle = _x_handle(provider, fields)
     if (provider_kind(provider) == "x" or provider == X_PROVIDER) and status == "healthy":
         for item in alertable_posts(fields.get("posts", []), datetime.now(timezone.utc),
                                     keywords=X_KEYWORDS, max_age_hours=X_MAX_AGE_HOURS):
-            if record_event_once(conn, f"x:{X_ACCOUNT}:{item['id']}", provider, captured_at, item):
+            if record_event_once(conn, f"x:{watch_handle}:{item['id']}", provider, captured_at, item):
                 new_posts.append(item)
     conn.close()
     LOG.info("capture provider=%s status=%s confidence=%.2f screenshot=%s pruned=%d", provider, status, confidence, bool(digest), pruned)
@@ -1128,7 +1157,8 @@ async def _capture(page: Any, provider: str) -> dict[str, Any]:
               "captured_at": captured_at, "reset_detected": reset_detected,
               "limit_reset_detected": limit_reset_detected, "new_posts": new_posts}
     for item in new_posts:
-        await _notify_post(item, screenshot_path)
+        notify_item = {**item, "watch_account": watch_handle} if watch_handle else item
+        await _notify_post(notify_item, screenshot_path)
     if reset_detected:
         label = _provider_label(provider)
         # 与日报同样的理由：值会折行，不能用靠行数对齐的 section 三列。
@@ -1327,8 +1357,10 @@ async def _run() -> None:
                                     await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
                                 elif kind == "codex" and "/codex/cloud/settings/" not in page.url:
                                     await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
-                                elif kind == "x" and X_ACCOUNT.lower() not in page.url.lower():
-                                    await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+                                elif kind == "x":
+                                    target_handle = str(target.get("account") or _x_handle(provider))
+                                    if target_handle and target_handle.lower() not in page.url.lower():
+                                        await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
                                 elif "about:blank" in page.url:
                                     await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
                                 captured.append(await _capture(page, provider))
@@ -1376,10 +1408,12 @@ def _watch_segments(item: dict[str, Any]) -> list[dict[str, Any]]:
 
     这一行的作用是让人知道**观察位还活着**——完全不渲染的话，采集挂了在日报上看不出来。
     """
-    posts = (item.get("fields") or {}).get("posts") or []
+    fields = item.get("fields") or {}
+    posts = fields.get("posts") or []
     hits = alertable_posts(posts, datetime.now(timezone.utc),
                            keywords=X_KEYWORDS, max_age_hours=24.0)
-    head = f"**📣 @{X_ACCOUNT}**"
+    account = _x_handle(str(item.get("provider") or ""), fields)
+    head = f"**📣 @{account}**"
     if not hits:
         return [{"kind": "text", "text": f"{head}　<font color='grey'>24h 内无重置相关动态</font>"}]
     latest = hits[-1]
@@ -1594,6 +1628,7 @@ def _build_control_snapshot() -> dict[str, Any]:
             "browser_enabled": bool(t.get("browser_enabled", True)),
             "effective_enabled": bool(t.get("effective_enabled", True)),
             "has_override": bool(t.get("has_override", False)),
+            "is_custom": bool(t.get("is_custom", False)),
             "latest_status": latest_status,
             "latest_captured_at": latest_captured_at,
         })
@@ -1653,6 +1688,76 @@ def _set_target_enabled(target_id: str, enabled: bool) -> dict[str, Any]:
     }
 
 
+class AddXTargetRequest(BaseModel):
+    handle: str
+    name: str = ""
+    cdp_port: int = 9224
+
+
+@app.post("/v1/quota/targets/x")
+def add_x_watch_target(req: AddXTargetRequest) -> dict[str, Any]:
+    handle = normalize_x_handle(req.handle)
+    if not handle or not re.fullmatch(r"[A-Za-z0-9_]{1,30}", handle):
+        raise HTTPException(status_code=400, detail="invalid X handle")
+
+    instances = get_browser_instances()
+    known_ports = {int(inst["port"]) for inst in instances}
+    port = int(req.cdp_port or 9224)
+    if known_ports and port not in known_ports:
+        raise HTTPException(status_code=404, detail=f"unknown browser port: {port}")
+
+    target = make_x_target(handle, port=port, name=req.name, is_custom=True)
+    target_id = target["id"]
+    state = load_control_state(_control_state_path())
+
+    extra_targets = [
+        item for item in (state.get("extra_targets") or [])
+        if str(item.get("id") or "").lower() != target_id.lower()
+    ]
+    builtin_non_custom = [
+        t for t in get_all_targets()
+        if not t.get("is_custom") and t["id"].lower() == target_id.lower()
+    ]
+    if not builtin_non_custom:
+        extra_targets.append(target)
+        state["extra_targets"] = extra_targets
+
+    state["targets"][target_id] = True
+    save_control_state(_control_state_path(), state)
+    _wake_event.set()
+    return {
+        "ok": True,
+        "target_id": target_id,
+        "target": target,
+        "control": _build_control_snapshot(),
+    }
+
+
+@app.delete("/v1/quota/targets/{target_id}")
+def delete_custom_target(target_id: str) -> dict[str, Any]:
+    state = load_control_state(_control_state_path())
+    extra_targets = list(state.get("extra_targets") or [])
+    removed = next((item for item in extra_targets if str(item.get("id")) == target_id), None)
+    if removed is None:
+        all_targets = get_all_targets()
+        if any(t["id"] == target_id for t in all_targets):
+            raise HTTPException(status_code=400, detail=f"cannot delete built-in target: {target_id}")
+        raise HTTPException(status_code=404, detail=f"unknown target: {target_id}")
+
+    state["extra_targets"] = [item for item in extra_targets if str(item.get("id")) != target_id]
+    state["targets"].pop(target_id, None)
+    save_control_state(_control_state_path(), state)
+
+    port = int(removed.get("cdp_port") or 9224)
+    closed_tabs = close_target_tabs_via_cdp(port, removed, active_kinds_on_port=set())
+    return {
+        "ok": True,
+        "target_id": target_id,
+        "closed_tabs": closed_tabs,
+        "control": _build_control_snapshot(),
+    }
+
+
 @app.post("/v1/quota/targets/{target_id}/enable")
 def enable_target(target_id: str) -> dict[str, Any]:
     return _set_target_enabled(target_id, True)
@@ -1707,7 +1812,11 @@ def disable_browser(port: int) -> dict[str, Any]:
 
 @app.post("/v1/quota/control/reset")
 def reset_control_overrides() -> dict[str, Any]:
-    save_control_state(_control_state_path(), {"targets": {}, "browsers": {}})
+    state = load_control_state(_control_state_path())
+    save_control_state(
+        _control_state_path(),
+        {"targets": {}, "browsers": {}, "extra_targets": state.get("extra_targets") or []},
+    )
     _wake_event.set()
     return {"ok": True, "control": _build_control_snapshot()}
 

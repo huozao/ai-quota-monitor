@@ -81,15 +81,16 @@ def test_get_chrome_instances_filters_disabled_target_urls_and_ports():
 
 def test_control_state_roundtrip_and_resilience(tmp_path: Path):
     state_file = tmp_path / "control_state.json"
-    assert load_control_state(state_file) == {"targets": {}, "browsers": {}}
+    assert load_control_state(state_file) == {"targets": {}, "browsers": {}, "extra_targets": []}
 
     state_file.write_text("{corrupt", encoding="utf-8")
-    assert load_control_state(state_file) == {"targets": {}, "browsers": {}}
+    assert load_control_state(state_file) == {"targets": {}, "browsers": {}, "extra_targets": []}
 
     save_control_state(state_file, {"targets": {"claude": False}, "browsers": {"9225": False}})
     assert load_control_state(state_file) == {
         "targets": {"claude": False},
         "browsers": {"9225": False},
+        "extra_targets": [],
     }
 
 
@@ -313,6 +314,8 @@ def test_unified_control_endpoints_targets_browsers_and_manage_page(tmp_path: Pa
         "/v1/quota/manage",
         "/v1/quota/control",
         "/v1/quota/control/reset",
+        "/v1/quota/targets/x",
+        "/v1/quota/targets/{target_id}",
         "/v1/quota/targets/{target_id}/enable",
         "/v1/quota/targets/{target_id}/disable",
         "/v1/quota/browsers/{port}/enable",
@@ -321,3 +324,71 @@ def test_unified_control_endpoints_targets_browsers_and_manage_page(tmp_path: Pa
         "/v1/quota/monitor/disable",
     ):
         assert expected_path in route_paths
+
+
+def test_multiple_x_watch_accounts_and_dynamic_add_delete(tmp_path: Path, monkeypatch):
+    data_dir = tmp_path / "data"
+    profile_dir = tmp_path / "profiles"
+    data_dir.mkdir()
+    profile_dir.mkdir()
+    monkeypatch.setattr(quota_app, "DATA_DIR", data_dir)
+    monkeypatch.setattr(quota_app, "PROFILE_DIR", profile_dir)
+    monkeypatch.setattr(quota_app, "DB_PATH", data_dir / "quota.sqlite3")
+    monkeypatch.setattr(quota_app, "SCREENSHOT_DIR", data_dir / "screenshots")
+    monkeypatch.setattr(quota_app, "ENABLE_FILE", data_dir / "ATTACH_ENABLED")
+    monkeypatch.setattr(quota_app, "_cdp_ready", lambda port=9224: True)
+    monkeypatch.setattr(quota_app, "is_browser_running", lambda port: True)
+    monkeypatch.setattr(quota_app, "close_target_tabs_via_cdp", lambda *args, **kwargs: 1)
+
+    # 1. Comma-separated X handles resolve into distinct targets & browser startup URLs
+    accounts = resolve_accounts(x_account="thsottiaux, @_mohansolo", include_claude=False)
+    assert [a["id"] for a in accounts] == ["codex", "x-thsottiaux", "x-_mohansolo"]
+    instances = get_chrome_instances(accounts, "/data/profiles")
+    assert len(instances) == 1
+    assert "https://x.com/thsottiaux" in instances[0]["urls"]
+    assert "https://x.com/_mohansolo" in instances[0]["urls"]
+
+    # 2. Tab URL matching strictly isolates multiple X handles
+    t_tibo = {"id": "x-thsottiaux", "kind": "x", "account": "thsottiaux"}
+    t_varun = {"id": "x-_mohansolo", "kind": "x", "account": "_mohansolo"}
+    assert quota_browser.url_matches_target("https://x.com/thsottiaux", t_tibo) is True
+    assert quota_browser.url_matches_target("https://x.com/_mohansolo", t_tibo) is False
+    assert quota_browser.url_matches_target("https://x.com/_mohansolo/status/123", t_varun) is True
+    assert quota_browser.url_matches_target("https://x.com/_mohansolo_fake", t_varun) is False
+
+    # 3. Dynamic add / disable / delete custom X watch via API
+    added = quota_app.add_x_watch_target(
+        quota_app.AddXTargetRequest(handle="https://x.com/_mohansolo", name="Varun Mohan (AGY)", cdp_port=9224)
+    )
+    assert added["ok"] is True
+    assert added["target_id"] == "x-_mohansolo"
+    targets = {t["id"]: t for t in added["control"]["targets"]}
+    assert targets["x-_mohansolo"]["is_custom"] is True
+    assert targets["x-_mohansolo"]["name"] == "Varun Mohan (AGY)"
+
+    # Resetting overrides keeps custom added watch target intact
+    reset_resp = quota_app.reset_control_overrides()
+    assert any(t["id"] == "x-_mohansolo" for t in reset_resp["control"]["targets"])
+
+    # Watch segments and card rendering use target-specific handle and custom title
+    card = quota_app.build_quota_card({
+        "provider": "x-_mohansolo",
+        "status": "healthy",
+        "fields": {"account": "_mohansolo", "posts": []},
+    })
+    assert card["title"] == "Varun Mohan (AGY) (@_mohansolo)"
+    segs = quota_app._watch_segments({
+        "provider": "x-_mohansolo",
+        "status": "healthy",
+        "fields": {"account": "_mohansolo", "posts": []},
+    })
+    assert "@_mohansolo" in segs[0]["text"]
+
+    # Built-in target cannot be deleted; custom target can be deleted
+    with pytest.raises(HTTPException) as del_builtin:
+        quota_app.delete_custom_target("codex")
+    assert del_builtin.value.status_code == 400
+
+    deleted = quota_app.delete_custom_target("x-_mohansolo")
+    assert deleted["ok"] is True
+    assert not any(t["id"] == "x-_mohansolo" for t in deleted["control"]["targets"])
