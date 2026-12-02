@@ -289,6 +289,18 @@ services:
   3. 观察位解析（`_parse_posts`）优先继承上一次 healthy capture 中已翻译的旧帖（`known_translations`），消除老推文重复网络调用。
   4. 卡片展示模型（`build_quota_card`）自动尝试从内存缓存补全历史记录中缺失的 `text_zh`。
 
+### 案例 11：2026-12 统一开关控制、多 X 观察位隔离与多线程唤醒治理
+- **背景与诉求**：用户希望能在网页端直接关闭 `Claude` 监控、启停任意账号/观察位或下线单个 Chrome 容器实例（释放内存且 `/healthz` 不误报 503），同时新增 Varun Mohan（`@_mohansolo`，Google Antigravity / AGY）作为第二个 X 观察位。
+- **关键坑点与工程解法**：
+  1. **控制路由反代前缀约束**：`txecs` Nginx 仅将 `/console/quota/api/*` 反代至本服务 `/v1/quota/*`（Authelia 保护）。因此所有管理界面（`/v1/quota/manage`）与控制接口（`/v1/quota/control`、`/v1/quota/targets/*`、`/v1/quota/browsers/*`、`/v1/quota/collect`、`/v1/quota/monitor/enable|disable`）必须全部挂在 `/v1/quota/*` 路径下，才能零改 Nginx 直接穿透 SSO 使用。
+  2. **多 X 观察位四层隔离**：
+     - 旧版 `url_matches_target` 对 `kind == "x"` 仅检查 `"x.com/" in url`，`get_chrome_instances` 对 `urls` 按 `kind` 去重，`_screenshot` 仅对 `provider == X_PROVIDER` 走 DOM 裁切截长图，`_notify_post` / `_watch_segments` 硬编码全局 `X_ACCOUNT`。
+     - 解法：为每个 X 目标按 `x.com/<handle>` 正则边界精确匹配（`_x_target_handle`）、启动 URL 按完整 URL 去重、`_screenshot` / `_capture` / `_notify_post` / `_watch_segments` 全按目标 `provider` 与 `account` 动态解析，`_notify` 用 `stem.rpartition("-")` 保留含 `-` 的 provider ID（避免 `x-_mohansolo` 被截断成 `x`）。
+  3. **同步路由线程唤醒异步采集循环的竞态**：
+     - FastAPI 同步路由运行在 anyio 线程池，直接调 `_wake_event.set()` 非线程安全；且旧 `_run()` 在循环**末尾**执行 `_wake_event.clear()`，导致采集尾部收到的唤醒被误清后空等 20~30 分钟；同时容器启动第 0 秒 Chrome 尚在绑定端口导致首轮 `connect_over_cdp` `ECONNREFUSED`。
+     - 解法：在 `startup()` 记录 `_main_loop`，经 `_trigger_wake()` 走 `call_soon_threadsafe(_wake_event.set)`；将 `_wake_event.clear()` 移至 `get_active_targets()` 之前；`_run()` 启动先轮询等待已启用 CDP 端口就绪（最多 15s）。
+  4. **控制台 4 卡并排展示**：`infra` `console-quota.html` 原写死 3 列网格导致第 4 张卡折到长截图下方，已升级为 `repeat(auto-fit, minmax(270px, 1fr))`（同步更新 `infra/tests/test-server-roles.sh` 守卫）。
+
 ---
 
 ## 8. 核心交付准则与部署闭环 (SSOT)
@@ -298,3 +310,26 @@ services:
 - **标准化容器化交付 (GitOps)**：
   生产环境**最终必须以容器化镜像方式进行部署**。流程严格遵守：
   `本地验证 -> Git Commit & Push -> GitHub Actions 自动构建镜像 (ghcr.io/huozao/ai-quota-monitor:sha-<commit>) -> infra 仓库 SOPS 配置更新镜像 Tag -> 宿主机 render.sh 单向安全下发重启`。杜绝任何配置漂移与部署回退。
+
+---
+
+## 9. 交接现状快照（2026-12-02 实测）
+
+供后续新会话快速核对当前生产状态与运行边界：
+
+- **生产部署版本**：
+  - `ai-quota-monitor` 生产镜像：`ghcr.io/huozao/ai-quota-monitor:sha-85daecc5cd505dc36be6b747a853a4d0f401975e`
+  - `infra` `main`：`9d49cde9bda142b62bfa93e29c528b6a495c6ab8`（`webdock2` `/home/webdock/infra` 与 `txecs` `/home/ubuntu/infra` 均已同步至此提交）
+- **当前监控目标拓扑（`/var/lib/webdock/quota_data/control_state.json` 持久化生效）**：
+  - **活跃采集目标（4 个）**：`codex`（9224, `ishell168`）、`codex_2`（9225, `www.nada.cn`）、`x-thsottiaux`（9224, `@thsottiaux`）、`x-_mohansolo`（9224, `Varun Mohan (AGY)`，通过 `extra_targets` 动态加入）。
+  - **已关闭目标（1 个）**：`claude`（`targets.claude = false`，已关闭标签页并从 `/latest`、`/history` 与日报隐藏，SQLite 历史保留；可在管理页一键重新开启）。
+  - **浏览器实例（2 个）**：Chrome `#9224` 与 Chrome `#9225` 均在线就绪。
+- **管理入口与通知契约**：
+  - 看板页面：`https://hydwang.xyz/console/quota/`（含 `🔄 刷新` 与 `⚙️ 开关管理` 按钮）
+  - 统一开关管理页：`https://hydwang.xyz/console/quota/api/manage`（支持全局暂停、单目标启停、新增/删除 X 观察位、单浏览器实例上线/下线及立即采集）
+  - 通知策略：X 观察位保持 `QUOTA_X_MAX_AGE_HOURS=24` 与关键词 `reset,limit,quota,credit`，24 小时内命中新帖即时推送 `quota.x_post` 中英双语飞书卡并附带对应目标截图；每日 `08:00,13:00,20:00`（`Asia/Singapore`）汇总全部活跃目标发送 `quota.daily_report`。
+- **新会话接手快速核验命令（只读）**：
+  ```bash
+  ssh webdock2 "wsl -d Ubuntu-24.04-WebDock -- bash -lc 'docker inspect quota-monitor --format \"{{.Config.Image}} {{.State.Health.Status}}\" && curl -sS http://127.0.0.1:18002/healthz && echo && cat /var/lib/webdock/quota_data/control_state.json'"
+  ssh txecs "git -C /home/ubuntu/infra rev-parse HEAD && sudo stat -c '%A %a %U:%G %n' /usr/local/share/site-entry/console-quota.html"
+  ```

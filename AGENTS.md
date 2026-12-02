@@ -45,6 +45,9 @@ to standalone clones; a private parent workspace is not required for local work.
 - **X watch translation resilience**:
   X post translations (`quota_monitor/translate.py`) use an in-memory positive-only LRU cache (`OrderedDict`) protected by an event-loop-safe concurrency semaphore (max 2) and double-checked caching. Never cache negative/None results upon network error or timeouts, ensuring subsequent polling cycles can self-heal. Old translations are inherited across healthy capture cycles in `quota_monitor/app.py` to prevent redundant network requests.
   See Case 10 in [docs/deployment-webdock2.md](docs/deployment-webdock2.md).
+- **Unified control plane & multi-X watch**:
+  Runtime target/browser toggles and dynamic X watch targets persist in `DATA_DIR/control_state.json`, exposed under `/v1/quota/*` (matching `/console/quota/api/*`) and `/manage`. Multi-X targets isolate tabs by handle URL boundary and wake the collector loop thread-safely via `_trigger_wake()`.
+  See Case 11 and Section 9 in [docs/deployment-webdock2.md](docs/deployment-webdock2.md).
 
 ## Local verification
 
