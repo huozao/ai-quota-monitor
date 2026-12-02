@@ -229,3 +229,49 @@ def test_notify_x_post_includes_grey_chinese_translation(monkeypatch):
     segments = kwargs["segments"]
     assert any("Auto-review is now free" in s["text"] for s in segments)
     assert any("翻译：自动审核现已免费" in s["text"] and "<font color='grey'>" in s["text"] for s in segments)
+
+
+def test_notify_post_custom_x_account_bilingual_and_screenshot_caption(tmp_path, monkeypatch):
+    monkeypatch.setenv("NOTIFY_ENDPOINT", "http://127.0.0.1:18020/send")
+    monkeypatch.setenv("NOTIFY_SOURCE_TOKEN", "test-token")
+    monkeypatch.setattr(quota_app, "DATA_DIR", tmp_path)
+
+    quota_app.add_x_watch_target(
+        quota_app.AddXTargetRequest(handle="_mohansolo", name="Varun Mohan (AGY)", cdp_port=9224)
+    )
+
+    shot = tmp_path / "x-_mohansolo-1796197355.png"
+    shot.write_bytes(b"pngdata")
+
+    payloads: list[dict] = []
+
+    class _FakeResp:
+        def read(self) -> bytes:
+            return b"ok"
+
+    def fake_urlopen(req, timeout=20):
+        payloads.append(json.loads(req.data.decode("utf-8")))
+        return _FakeResp()
+
+    monkeypatch.setattr(quota_app.urllib.request, "urlopen", fake_urlopen)
+
+    item = {
+        "id": "2127648858826223888",
+        "url": "https://x.com/_mohansolo/status/2127648858826223888",
+        "posted_at": "2026-12-02T07:00:00Z",
+        "author": "@_mohansolo",
+        "watch_account": "_mohansolo",
+        "text": "Resetting Gemini quota on AGY for all users",
+        "text_zh": "为所有用户重置 AGY 上的 Gemini 配额",
+    }
+    asyncio.run(quota_app._notify_post(item, shot))
+
+    assert len(payloads) == 1
+    p = payloads[0]
+    assert p["event"] == "quota.x_post"
+    assert p["title"] == "@_mohansolo 发布重置相关动态"
+    assert p["dedup_key"] == "quota:x_post:_mohansolo:2127648858826223888"
+    assert p["images"][0]["caption"] == "Varun Mohan (AGY) 截图"
+    seg_texts = [s.get("text", "") for s in p["segments"] if s.get("kind") == "text"]
+    assert any("Resetting Gemini quota on AGY for all users" in t for t in seg_texts)
+    assert any("翻译：为所有用户重置 AGY 上的 Gemini 配额" in t and "<font color='grey'>" in t for t in seg_texts)

@@ -828,12 +828,14 @@ async def _notify(event: str, title: str, *, summary: str = "", subtitle: str = 
                 LOG.warning("notification image too large path=%s", path)
                 continue
             ref = f"screen-{index}"
-            provider_key = path.stem.replace("-trend", "").split("-")[0]
-            label = _provider_label(provider_key).get("name", provider_key)
-            if "-trend" in path.stem or "trend" in path.name:
-                caption = f"{label} 周限额趋势"
+            stem = path.stem
+            if stem.endswith("-trend"):
+                provider_key = stem[:-len("-trend")]
+                caption = f"{_provider_label(provider_key).get('name', provider_key)} 周限额趋势"
             else:
-                caption = f"{label} 截图"
+                base, sep, suffix = stem.rpartition("-")
+                provider_key = base if (sep and suffix.isdigit()) else stem.split("-")[0]
+                caption = f"{_provider_label(provider_key).get('name', provider_key)} 截图"
             images.append({"ref": ref, "caption": caption, "png_base64": base64.b64encode(raw).decode()})
             body_segments.append({"kind": "image", "image_ref": ref})
         except OSError:
