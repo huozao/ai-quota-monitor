@@ -314,17 +314,19 @@ services:
 
 ---
 
-## 9. 交接现状快照（2026-12-02 实测）
+## 9. 交接现状快照（2026-12-05 实测）
 
 供后续新会话快速核对当前生产状态与运行边界：
 
 - **生产部署版本**：
-  - `ai-quota-monitor` 生产镜像：`ghcr.io/huozao/ai-quota-monitor:sha-85daecc5cd505dc36be6b747a853a4d0f401975e`
-  - `infra` `main`：`9d49cde9bda142b62bfa93e29c528b6a495c6ab8`（`webdock2` `/home/webdock/infra` 与 `txecs` `/home/ubuntu/infra` 均已同步至此提交）
+  - `ai-quota-monitor` 生产运行镜像：`ghcr.io/huozao/ai-quota-monitor:sha-7069e547a97788159568122d9f0631396c631158`（`healthy`；修复多 X 观察位休眠唤醒死锁，后续纯文档提交不改变运行代码）
+  - `infra` `main`：`55e78ce0deccc6408de63aeb305f73cc84c9cb28`（`webdock2` `/home/webdock/infra` 已同步至此提交；`txecs` `/home/ubuntu/infra` 实测为 `82c3716329aed6e02641640652293b7006c1fc0b`，本次仅更新 `webdock2` 加密镜像 pin，未改动 `txecs` 静态页）
 - **当前监控目标拓扑（`/var/lib/webdock/quota_data/control_state.json` 持久化生效）**：
-  - **活跃采集目标（4 个）**：`codex`（9224, `ishell168`）、`codex_2`（9225, `www.nada.cn`）、`x-thsottiaux`（9224, `@thsottiaux`）、`x-_mohansolo`（9224, `Varun Mohan (AGY)`，通过 `extra_targets` 动态加入）。
+  - **活跃采集目标（4 个）**：`codex`（9224, `ishell168`, `healthy`）、`codex_2`（9225, `www.nada.cn`, `partial` 但截图正常）、`x-thsottiaux`（9224, `@thsottiaux`, `healthy`）、`x-_mohansolo`（9224, `Varun Mohan (AGY)`, `healthy`，通过 `extra_targets` 动态加入）。
   - **已关闭目标（1 个）**：`claude`（`targets.claude = false`，已关闭标签页并从 `/latest`、`/history` 与日报隐藏，SQLite 历史保留；可在管理页一键重新开启）。
   - **浏览器实例（2 个）**：Chrome `#9224` 与 Chrome `#9225` 均在线就绪。
+- **近期已确认闭环状态（2026-12-05 实测）**：
+  - 针对 `cc65c77` 引入的 X 标签页休眠唤醒失效（详见案例 11 第 5 点），`7069e54` 部署上线后已连续完成两轮采集验证：首轮 `x-thsottiaux`（`id=11394`）与 `x-_mohansolo`（`id=11395`）正常进入 `about:blank#quota-target=x-...` 休眠；第二轮手动触发 `/v1/quota/collect` 后两路均成功唤醒回 `https://x.com/<handle>` 并产出生效截图（`id=11398` / `id=11399`），`/v1/quota/latest` 与截图接口均已恢复正常推文内容展示。
 - **管理入口与通知契约**：
   - 看板页面：`https://hydwang.xyz/console/quota/`（含 `🔄 刷新` 与 `⚙️ 开关管理` 按钮）
   - 统一开关管理页：`https://hydwang.xyz/console/quota/api/manage`（支持全局暂停、单目标启停、新增/删除 X 观察位、单浏览器实例上线/下线及立即采集）
