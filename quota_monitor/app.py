@@ -1316,6 +1316,25 @@ def _find_page(pages: list[Any], target: dict[str, Any] | str) -> Any | None:
     return next((p for p in pages if _page_matches(p, target)), None)
 
 
+def _needs_wake_navigation(current_url: str, target: dict[str, Any]) -> bool:
+    """判断标签页在采集前是否需要从休眠页或偏离页导航回目标 URL。"""
+    lowered = str(current_url or "").strip().lower()
+    if not lowered or "about:blank" in lowered:
+        return True
+    kind = str(target.get("kind") or provider_kind(str(target.get("id") or "")))
+    if kind == "claude":
+        return "#settings/usage" not in lowered
+    if kind == "codex":
+        return "/codex/cloud/settings/" not in lowered
+    if kind == "x":
+        provider = str(target.get("id") or "")
+        handle = str(target.get("account") or _x_handle(provider)).strip().lstrip("@").lower()
+        if handle:
+            return not re.search(rf"x\.com/{re.escape(handle)}/?(?:$|[?#])", lowered)
+        return "x.com/" not in lowered
+    return False
+
+
 async def _run() -> None:
     global _last_cycle_progress
     # 关键安全边界：在 ATTACH_ENABLED 出现前，浏览器存在但 Playwright/CDP 不接管。
@@ -1356,7 +1375,6 @@ async def _run() -> None:
                             for target in acc_list:
                                 _last_cycle_progress = time.time()
                                 provider = target["id"]
-                                kind = target["kind"]
                                 url = target["url"]
                                 matching = [p for p in pages if _page_matches(p, target)]
                                 if not matching:
@@ -1374,15 +1392,7 @@ async def _run() -> None:
                                         except Exception:
                                             pass
                                 claimed_pages.append(page)
-                                if kind == "claude" and "#settings/usage" not in page.url:
-                                    await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
-                                elif kind == "codex" and "/codex/cloud/settings/" not in page.url:
-                                    await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
-                                elif kind == "x":
-                                    target_handle = str(target.get("account") or _x_handle(provider))
-                                    if target_handle and target_handle.lower() not in page.url.lower():
-                                        await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
-                                elif "about:blank" in page.url:
+                                if _needs_wake_navigation(page.url, target):
                                     await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
                                 captured.append(await _capture(page, provider))
                                 _last_cycle_progress = time.time()

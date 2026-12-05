@@ -300,6 +300,7 @@ services:
      - FastAPI 同步路由运行在 anyio 线程池，直接调 `_wake_event.set()` 非线程安全；且旧 `_run()` 在循环**末尾**执行 `_wake_event.clear()`，导致采集尾部收到的唤醒被误清后空等 20~30 分钟；同时容器启动第 0 秒 Chrome 尚在绑定端口导致首轮 `connect_over_cdp` `ECONNREFUSED`。
      - 解法：在 `startup()` 记录 `_main_loop`，经 `_trigger_wake()` 走 `call_soon_threadsafe(_wake_event.set)`；将 `_wake_event.clear()` 移至 `get_active_targets()` 之前；`_run()` 启动先轮询等待已启用 CDP 端口就绪（最多 15s）。
   4. **控制台 4 卡并排展示**：`infra` `console-quota.html` 原写死 3 列网格导致第 4 张卡折到长截图下方，已升级为 `repeat(auto-fit, minmax(270px, 1fr))`（同步更新 `infra/tests/test-server-roles.sh` 守卫）。
+  5. **休眠锚点含句柄导致 X 目标唤醒死锁（2026-12-05 修复）**：休眠 URL `about:blank#quota-target=x-<handle>` 自带 `<handle>` 子串；`cc65c77` 将 `elif kind == "x" and ...:` 拆成外层 `elif kind == "x":` + 内层 `if handle not in url:` 后，因内层为假且阻断了落入 `elif "about:blank"` 分支，导致 X 标签页首次休眠后永久卡在 `about:blank` 报 `schema_changed` 且无截图。已抽取 `_needs_wake_navigation()` 优先判定 `about:blank` 并对 X URL 做正则路径边界校验。
 
 ---
 

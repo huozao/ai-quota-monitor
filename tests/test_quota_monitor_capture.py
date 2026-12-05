@@ -725,3 +725,109 @@ def test_chat_history_login_title_does_not_trigger_auth_required(data_dir):
     real_login_text = "Welcome back\nPlease log in to continue\nEnter your email"
     fields_login, _, status_login = quota_app._parse("claude", real_login_text)
     assert status_login == "auth_required"
+
+
+def test_needs_wake_navigation_handles_hibernated_x_pages():
+    tibo = {"id": "x-thsottiaux", "kind": "x", "account": "thsottiaux", "url": "https://x.com/thsottiaux"}
+    varun = {"id": "x-_mohansolo", "kind": "x", "account": "_mohansolo", "url": "https://x.com/_mohansolo"}
+    codex = {"id": "codex", "kind": "codex", "url": "https://chatgpt.com/codex/cloud/settings/usage"}
+    claude = {"id": "claude", "kind": "claude", "url": "https://claude.ai/settings/usage"}
+
+    # Hibernated pages carry the provider id in the fragment (which contains the X handle): must wake up!
+    assert quota_app._needs_wake_navigation("about:blank#quota-target=x-thsottiaux", tibo) is True
+    assert quota_app._needs_wake_navigation("about:blank#quota-target=x-_mohansolo", varun) is True
+    assert quota_app._needs_wake_navigation("about:blank#quota-target=codex", codex) is True
+    assert quota_app._needs_wake_navigation("about:blank#quota-target=claude", claude) is True
+    assert quota_app._needs_wake_navigation("", tibo) is True
+
+    # Profile pages already at target timeline do not need redundant goto
+    assert quota_app._needs_wake_navigation("https://x.com/thsottiaux", tibo) is False
+    assert quota_app._needs_wake_navigation("https://x.com/_mohansolo/", varun) is False
+    assert quota_app._needs_wake_navigation("https://x.com/thsottiaux?s=20", tibo) is False
+
+    # Drifted X URLs or handle lookalikes must navigate back to profile
+    assert quota_app._needs_wake_navigation("https://x.com/thsottiaux/status/12345", tibo) is True
+    assert quota_app._needs_wake_navigation("https://x.com/thsottiaux_fake", tibo) is True
+    assert quota_app._needs_wake_navigation("https://x.com/home", tibo) is True
+
+
+def test_run_wakes_hibernated_x_pages_to_profile_url(data_dir, monkeypatch):
+    class HibernatedPage:
+        def __init__(self, url: str) -> None:
+            self.url = url
+            self.goto_calls: list[str] = []
+
+        async def goto(self, url: str, **kwargs) -> None:
+            self.goto_calls.append(url)
+            self.url = url
+
+        async def close(self) -> None:
+            return None
+
+    tibo_page = HibernatedPage("about:blank#quota-target=x-thsottiaux")
+    varun_page = HibernatedPage("about:blank#quota-target=x-_mohansolo")
+    targets = [
+        {"id": "x-thsottiaux", "kind": "x", "account": "thsottiaux", "cdp_url": "http://127.0.0.1:9224", "url": "https://x.com/thsottiaux"},
+        {"id": "x-_mohansolo", "kind": "x", "account": "_mohansolo", "cdp_url": "http://127.0.0.1:9224", "url": "https://x.com/_mohansolo"},
+    ]
+
+    class FakeContext:
+        def __init__(self, pages: list[HibernatedPage]) -> None:
+            self.pages = pages
+
+    class FakeBrowser:
+        def __init__(self, context: FakeContext) -> None:
+            self.contexts = [context]
+
+    class FakeChromium:
+        def __init__(self, context: FakeContext) -> None:
+            self._context = context
+
+        async def connect_over_cdp(self, cdp_url: str, timeout: int = 0) -> FakeBrowser:
+            return FakeBrowser(self._context)
+
+    class FakePlaywrightCM:
+        def __init__(self, context: FakeContext) -> None:
+            self.chromium = FakeChromium(context)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    seen_urls_at_capture: list[tuple[str, str]] = []
+
+    async def fake_capture(page, provider: str) -> dict:
+        seen_urls_at_capture.append((provider, page.url))
+        if len(seen_urls_at_capture) >= len(targets):
+            quota_app._stop.set()
+        return {"provider": provider, "status": "healthy", "fields": {"posts": []}}
+
+    async def fake_daily_report(captured) -> None:
+        return None
+
+    context = FakeContext([tibo_page, varun_page])
+    data_dir.mkdir(parents=True, exist_ok=True)
+    enable_file = data_dir / "ATTACH_ENABLED"
+    enable_file.write_text("", encoding="utf-8")
+    monkeypatch.setattr(quota_app, "ENABLE_FILE", enable_file)
+    quota_app._stop.clear()
+    monkeypatch.setattr(quota_app, "get_browser_instances", lambda: [{"port": 9224, "enabled": True}])
+    monkeypatch.setattr(quota_app, "_check_cdp_port", lambda port: True)
+    monkeypatch.setattr(quota_app, "get_active_targets", lambda: targets)
+    monkeypatch.setattr(quota_app, "async_playwright", lambda: FakePlaywrightCM(context))
+    monkeypatch.setattr(quota_app, "_capture", fake_capture)
+    monkeypatch.setattr(quota_app, "_maybe_daily_report", fake_daily_report)
+
+    try:
+        asyncio.run(quota_app._run())
+    finally:
+        quota_app._stop.clear()
+
+    assert tibo_page.goto_calls == ["https://x.com/thsottiaux"]
+    assert varun_page.goto_calls == ["https://x.com/_mohansolo"]
+    assert seen_urls_at_capture == [
+        ("x-thsottiaux", "https://x.com/thsottiaux"),
+        ("x-_mohansolo", "https://x.com/_mohansolo"),
+    ]
