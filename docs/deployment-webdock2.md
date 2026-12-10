@@ -324,20 +324,22 @@ services:
 - **数据和页面**：WebDock2 本地 `/healthz` 和 txecs 隧道探针均返回 200，CDP 9224、9225 已就绪。通过 txecs 隧道读取真实历史、截图和趋势图，在隔离 Chromium 中用已部署的控制台 HTML 渲染，验证首屏显示主 Codex 的 5 小时及周剩余额度。21:08（UTC+8）的自然采集为 `healthy`。公网入口确认会跳转登录，仍待验证登录后的公网端到端访问及下一次 Windows 计划重启的自愈。
 - **当时的采集缺口**：辅 Codex 自本次故障前已出现 `partial`，无可确认的剩余额度数字。两个 X 观察位恢复轮询后持续出现 `schema_changed`，截图报 `X screenshot DOM boundary unavailable`。兼容处理见下节。
 
-### X 观察位的帖子识别与截图取证
+### 2026-12-10 X 观察位恢复与截图取证
 
+- **当前部署**：生产镜像固定在 `sha-413c48621bbfa4b7b7eacc919e09eca1d7a6b9ca`，GHCR 摘要为 `sha256:41f6279c51bdc7658858006ecdf1f7a4702171ed351513f68a4072198b8fee50`，GitHub 发布运行号为 `48556631790`。WebDock2 从 infra `main` 提交 `57644afea75774cf34e6c0e81878c89e08b21078` 渲染 SOPS 配置，21:32（UTC+8）仅重建 `quota-monitor`。主 `webdock` 容器没有重启。
 - X 可在缺少 `data-testid=tweet`、`tweetText` 和 `time` 的情况下完整显示帖子。采集器兼容旧结构与语义化 `article`，以正文节点和 X 帖子永久链接识别帖子，跳过嵌套引用。时间优先取 `time[datetime]`，否则从永久链接中的 Snowflake 帖子 ID 还原 UTC 时间。告警继续执行时间窗口和帖子 ID 去重。
 - 截图与解析状态独立。时间线边界可用时保留裁剪截图，边界缺失或 CDP 裁剪失败时保存当前浏览器视口。只要 PNG 成功落盘，异常记录也通过 `screenshot_url` 展示同一轮现场。页面已关闭或浏览器完全无法截图时，记录错误并省略截图链接。历史缺图仍保持缺图。
-- 本地验证入口是 `tests/test_quota_monitor_watch.py` 和 `tests/test_quota_monitor_capture.py`。部署后以自然轮询写入的 `/v1/quota/latest` 与历史记录为准，核对帖子列表、解析状态及同一轮截图接口。
+- **生产验收**：上线后的首轮自然采集在 21:32–21:33（UTC+8）写入。两个 X 目标均为 `healthy`，各有 6 条帖子。经 txecs 隧道核对 `/v1/quota/latest` 与历史接口，两个同轮 PNG 均返回 200。隔离 Chromium 使用线上 HTML 和真实生产响应，确认两张 X 卡片均显示帖子和截图。
+- **接手核验**：优先检查运行镜像与 `/healthz`，再在 `/v1/quota/latest` 和历史接口核对自然采集的状态、帖子与对应截图。异常视口截图已通过本地 Chromium 和回归测试，生产首轮两路均正常，因此此次未在生产触发故障分支。回归入口为 `tests/test_quota_monitor_watch.py` 和 `tests/test_quota_monitor_capture.py`。辅 Codex 的额度缺失仍待单独确认。
 
 ### 2026-12-05 多 X 休眠唤醒验收快照
 
-供后续新会话快速核对当前生产状态与运行边界：
+以下为 12 月 5 日的验收证据。当前 X 部署以 12 月 10 日记录为准。
 
 - **生产部署版本**：
   - `ai-quota-monitor` 生产运行镜像：`ghcr.io/huozao/ai-quota-monitor:sha-7069e547a97788159568122d9f0631396c631158`（`healthy`；修复多 X 观察位休眠唤醒死锁，后续纯文档提交不改变运行代码）
   - `infra` `main`：`55e78ce0deccc6408de63aeb305f73cc84c9cb28`（`webdock2` `/home/webdock/infra` 已同步至此提交；`txecs` `/home/ubuntu/infra` 实测为 `82c3716329aed6e02641640652293b7006c1fc0b`，本次仅更新 `webdock2` 加密镜像 pin，未改动 `txecs` 静态页）
-- **当前监控目标拓扑（`/var/lib/webdock/quota_data/control_state.json` 持久化生效）**：
+- **当时的监控目标拓扑（`/var/lib/webdock/quota_data/control_state.json` 持久化生效）**：
   - **活跃采集目标（4 个）**：`codex`（9224, `ishell168`, `healthy`）、`codex_2`（9225, `www.nada.cn`, `partial` 但截图正常）、`x-thsottiaux`（9224, `@thsottiaux`, `healthy`）、`x-_mohansolo`（9224, `Varun Mohan (AGY)`, `healthy`，通过 `extra_targets` 动态加入）。
   - **已关闭目标（1 个）**：`claude`（`targets.claude = false`，已关闭标签页并从 `/latest`、`/history` 与日报隐藏，SQLite 历史保留；可在管理页一键重新开启）。
   - **浏览器实例（2 个）**：Chrome `#9224` 与 Chrome `#9225` 均在线就绪。
