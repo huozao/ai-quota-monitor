@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import datetime, timedelta, timezone
+from shutil import which
 
 import pytest
 
@@ -139,6 +140,68 @@ def _fresh(text: str, pid: str) -> dict[str, str]:
         "posted_at": (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat().replace("+00:00", "Z"),
         "url": f"/thsottiaux/status/{pid}",
     }
+
+
+def test_schema_changed_capture_serves_viewport_screenshot(data_dir):
+    page = FakeXPage([])
+
+    result = asyncio.run(quota_app._capture(page, quota_app.X_PROVIDER))
+
+    assert result["status"] == "schema_changed"
+    assert result["screenshot_path"].read_bytes() == b"png"
+    record = quota_app.latest(include_disabled=True)["providers"][quota_app.X_PROVIDER]
+    assert record["status"] == "schema_changed"
+    assert record["screenshot_url"].endswith(f"/captures/{record['id']}/screenshot")
+    assert quota_app.screenshot(record["id"]).path == str(result["screenshot_path"])
+
+
+@pytest.mark.skipif(not which("google-chrome"), reason="需要本机 Chromium 浏览器验证 X DOM")
+def test_read_posts_supports_semantic_articles_without_test_ids_or_time():
+    from patchright.async_api import async_playwright
+
+    async def read_posts():
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(executable_path=which("google-chrome"))
+            try:
+                page = await browser.new_page()
+                await page.set_content("""
+                    <main>
+                      <article>
+                        <a href="/author/status/2130209164953841732">Dec 8</a>
+                        <div dir="auto" lang="en">Limits reset today</div>
+                        <div role="link">
+                          <a href="/quoted/status/2130209164953841733"></a>
+                          <article><a href="/quoted/status/2130209164953841733">Dec 8</a>
+                            <div dir="auto" lang="en">Quoted text</div>
+                          </article>
+                        </div>
+                        <a href="/author/status/2130209164953841732/analytics">views</a>
+                      </article>
+                      <article data-testid="tweet">
+                        <a href="/legacy/status/123"><time datetime="2026-12-07T08:00:00Z">Dec 7</time></a>
+                        <div data-testid="tweetText">Legacy text</div>
+                      </article>
+                      <div role="article">
+                        <a href="/media/status/2130209164953841734">Dec 8</a>
+                        <a href="/media/status/2130209164953841734/photo/1">Photo</a>
+                      </div>
+                      <article>
+                        <a href="https://example.org/other/status/2130209164953841735">External link</a>
+                      </article>
+                    </main>
+                    """)
+                return await quota_app._read_posts(page)
+            finally:
+                await browser.close()
+
+    posts = asyncio.run(read_posts())
+    assert [(post["id"], post["author"], post["text"]) for post in posts] == [
+        ("2130209164953841732", "@author", "Limits reset today"),
+        ("123", "@legacy", "Legacy text"),
+        ("2130209164953841734", "@media", ""),
+    ]
+    assert posts[0]["posted_at"] == "2026-12-08T07:53:36.954000+00:00"
+    assert posts[1]["posted_at"] == "2026-12-07T08:00:00Z"
 
 
 def test_capture_stores_posts_and_notifies_reset_hits_once(data_dir, sent):

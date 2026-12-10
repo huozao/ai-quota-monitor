@@ -216,6 +216,24 @@ def test_page_failure_still_marks_network_error(data_dir):
     assert "RuntimeError" in _row_error()
 
 
+def test_x_uses_viewport_if_cdp_capture_fails(data_dir, monkeypatch):
+    async def clip(page):
+        return {"x": 0, "y": 0, "width": 1350, "height": 2280}
+
+    async def fail(page, path, clip):
+        raise TimeoutError("CDP capture timed out")
+
+    monkeypatch.setattr(quota_app, "_x_screenshot_clip", clip)
+    monkeypatch.setattr(quota_app, "_x_screenshot_via_cdp", fail)
+    page = FakePage("", screenshot_fails=0)
+
+    path, error = asyncio.run(quota_app._screenshot(page, quota_app.X_PROVIDER))
+
+    assert path.read_bytes() == b"png"
+    assert page.shots == 1
+    assert not error
+
+
 def _row_error() -> str:
     conn = quota_app._db()
     row = _row(conn)

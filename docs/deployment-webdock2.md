@@ -322,7 +322,13 @@ services:
 - **原因**：12 月 9 日 Windows Update 的计划重启走了 WSL 关机流程。旧单元执行 `docker compose down`，在删除 `quota-monitor` 时遇到 WSL 关机超时，容器留下 `Dead / marked for removal` 状态。之后 Compose 启动失败，WebDock2 的配额 API 端口没有监听，txecs 反向代理无法取得数据。整机直接断电通常不会执行这段关机流程，因此此前断电恢复成功与这次故障可以同时成立。
 - **部署证据**：GitHub `huozao/webdock` 的 `main` 提交 `9af5fdffc2c5d2879a83e0dc2bbd12959e864f03` 包含第 4 节的宿主机单元修复。WebDock2 上单元文件与该提交按 SHA256 核对一致，systemd 已加载，无待重载变更。12 月 10 日 16:45（UTC+8）的日志记录了 `quota-monitor` 重新创建并启动。接手复核时 `webdock`、`quota-monitor` 均为 `healthy`，项目中没有残留的 `Dead` 容器。采集镜像继续运行 `sha-7069e547a97788159568122d9f0631396c631158`。
 - **数据和页面**：WebDock2 本地 `/healthz` 和 txecs 隧道探针均返回 200，CDP 9224、9225 已就绪。通过 txecs 隧道读取真实历史、截图和趋势图，在隔离 Chromium 中用已部署的控制台 HTML 渲染，验证首屏显示主 Codex 的 5 小时及周剩余额度。21:08（UTC+8）的自然采集为 `healthy`。公网入口确认会跳转登录，仍待验证登录后的公网端到端访问及下一次 Windows 计划重启的自愈。
-- **现有采集缺口**：辅 Codex 自本次故障前已出现 `partial`，目前仍无可确认的剩余额度数字。两个 X 观察位恢复轮询后持续出现 `schema_changed`，截图报 `X screenshot DOM boundary unavailable`。后续从现有页面和采集证据确认时间线为何缺少可识别的帖子节点，再决定是否修改解析或截图逻辑。
+- **当时的采集缺口**：辅 Codex 自本次故障前已出现 `partial`，无可确认的剩余额度数字。两个 X 观察位恢复轮询后持续出现 `schema_changed`，截图报 `X screenshot DOM boundary unavailable`。兼容处理见下节。
+
+### X 观察位的帖子识别与截图取证
+
+- X 可在缺少 `data-testid=tweet`、`tweetText` 和 `time` 的情况下完整显示帖子。采集器兼容旧结构与语义化 `article`，以正文节点和 X 帖子永久链接识别帖子，跳过嵌套引用。时间优先取 `time[datetime]`，否则从永久链接中的 Snowflake 帖子 ID 还原 UTC 时间。告警继续执行时间窗口和帖子 ID 去重。
+- 截图与解析状态独立。时间线边界可用时保留裁剪截图，边界缺失或 CDP 裁剪失败时保存当前浏览器视口。只要 PNG 成功落盘，异常记录也通过 `screenshot_url` 展示同一轮现场。页面已关闭或浏览器完全无法截图时，记录错误并省略截图链接。历史缺图仍保持缺图。
+- 本地验证入口是 `tests/test_quota_monitor_watch.py` 和 `tests/test_quota_monitor_capture.py`。部署后以自然轮询写入的 `/v1/quota/latest` 与历史记录为准，核对帖子列表、解析状态及同一轮截图接口。
 
 ### 2026-12-05 多 X 休眠唤醒验收快照
 

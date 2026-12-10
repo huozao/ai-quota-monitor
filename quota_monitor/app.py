@@ -399,37 +399,62 @@ def _parse(provider: str, text: str) -> tuple[dict[str, Any], float, str]:
     return fields, confidence, status
 
 
-# ⚠️ 帖子正文不能从 body 文本里切。时间线是虚拟列表，正文、转发说明、引用卡片和「显示更多」
-# 在纯文本里连成一片，切不出边界也拿不到永久链接；每条帖子的 article 节点才是稳定边界。
-POST_SELECTOR = "article[data-testid='tweet']"
-_POST_JS = """
-els => els.slice(0, LIMIT).map(el => {
-  const time = el.querySelector('time');
-  const anchor = time ? time.closest('a') : null;
-  const body = el.querySelector("[data-testid='tweetText']");
-  const name = el.querySelector("[data-testid='User-Name']");
-  const handle = name ? (name.innerText.match(/@[A-Za-z0-9_]+/) || [''])[0] : '';
-  return {
-    url: anchor ? anchor.getAttribute('href') : '',
-    posted_at: time ? time.getAttribute('datetime') : '',
-    author: handle,
-    text: body ? body.innerText.slice(0, 600) : '',
-  };
-})
+# X 的新旧页面都按独立帖子节点提取。外层帖子的正文、时间与永久链接不能从引用卡片借用。
+POST_SELECTOR = ":is(article, [role='article'], [data-testid='tweet'])"
+_POST_JS = r"""
+els => {
+  const selector = POST_SELECTOR;
+  const posts = new Map();
+  for (const el of els) {
+    if (el.parentElement?.closest(selector)) continue;
+    const owned = css => [...el.querySelectorAll(css)].filter(node =>
+      node.closest(selector) === el && !el.contains(node.closest('[role="link"]')));
+    const links = owned('a[href*="/status/"]').flatMap(anchor => {
+      const href = anchor.getAttribute('href');
+      if (!URL.canParse(href, 'https://x.com')) return [];
+      const url = new URL(href, 'https://x.com');
+      const match = url.pathname.match(/^\/([a-z0-9_]+)\/status\/(\d{1,19})\/?$/i);
+      if (url.protocol !== 'https:' || !/^(?:(?:www|mobile)\.)?(?:x|twitter)\.com$/.test(url.hostname)
+          || !match) return [];
+      return [{ handle: match[1], id: match[2], time: anchor.querySelector('time[datetime]') }];
+    });
+    const link = links.find(item => item.time) || links[0];
+    if (!link || posts.has(link.id)) continue;
+    const body = owned("[data-testid='tweetText']")[0] || owned("[lang][dir='auto']")[0];
+    posts.set(link.id, {
+      url: 'https://x.com/' + link.handle + '/status/' + link.id,
+      posted_at: link.time?.getAttribute('datetime') || '',
+      author: '@' + link.handle,
+      text: body ? body.innerText.slice(0, 600) : '',
+    });
+    if (posts.size >= LIMIT) break;
+  }
+  return [...posts.values()];
+}
 """
 
 
+def _post_timestamp(post_id_value: str) -> str:
+    """Recover a modern X Snowflake timestamp when the DOM only has a date label."""
+    if not re.fullmatch(r"[1-9]\d{16,18}", post_id_value) or int(post_id_value) >= 1 << 63:
+        return ""
+    timestamp_ms = (int(post_id_value) >> 22) + 1_288_834_974_657
+    return datetime.fromtimestamp(timestamp_ms / 1000, tz=timezone.utc).isoformat()
+
+
 async def _read_posts(page: Any) -> list[dict[str, Any]]:
-    items = await page.locator(POST_SELECTOR).evaluate_all(_POST_JS.replace("LIMIT", str(X_POST_LIMIT)))
+    script = _POST_JS.replace("POST_SELECTOR", json.dumps(POST_SELECTOR)).replace("LIMIT", str(X_POST_LIMIT))
+    items = await page.locator(POST_SELECTOR).evaluate_all(script)
     posts: list[dict[str, Any]] = []
     for item in items:
         href = str(item.get("url") or "")
-        if not post_id(href):
+        pid = post_id(href)
+        if not pid:
             continue
         posts.append({
-            "id": post_id(href),
+            "id": pid,
             "url": f"https://x.com{href}" if href.startswith("/") else href,
-            "posted_at": item.get("posted_at") or "",
+            "posted_at": item.get("posted_at") or _post_timestamp(pid),
             "author": item.get("author") or "",
             "text": (item.get("text") or "").strip(),
         })
@@ -451,7 +476,7 @@ async def _parse_posts(
     # 还没渲染，于是 0 条帖子被判成 schema_changed——看板显示「未读到帖子」、日报挂「采集
     # 异常」，全是假警报。等第一条 article 出现再读，等不到才按空结果判。
     try:
-        await page.locator(POST_SELECTOR).first.wait_for(timeout=X_POST_WAIT_MS)
+        await page.locator(f"{POST_SELECTOR}:has(a[href*='/status/'])").first.wait_for(timeout=X_POST_WAIT_MS)
     except Exception:  # noqa: BLE001 - 等不到就走下面的空结果分支，由那里区分登录态与结构变化
         LOG.warning("timeline did not render within %dms", X_POST_WAIT_MS)
     posts = await _read_posts(page)
@@ -885,7 +910,7 @@ async def _x_screenshot_clip(page: Any) -> dict[str, int] | None:
     try:
         metrics = await page.evaluate(
             """() => {
-                const articles = Array.from(document.querySelectorAll("article[data-testid='tweet']"));
+                const articles = Array.from(document.querySelectorAll(POST_SELECTOR));
                 const bottoms = articles.map((article) => {
                     const rect = article.getBoundingClientRect();
                     return rect.bottom + window.scrollY;
@@ -895,7 +920,7 @@ async def _x_screenshot_clip(page: Any) -> dict[str, int] | None:
                     viewport_height: window.innerHeight,
                     article_bottom: bottoms.length ? Math.max(...bottoms) : 0,
                 };
-            }"""
+            }""".replace("POST_SELECTOR", json.dumps(POST_SELECTOR))
         )
         if not isinstance(metrics, dict):
             return None
@@ -964,18 +989,21 @@ async def _screenshot(page: Any, provider: str) -> tuple[Path | None, str]:
     另外失败时旧代码仍把路径写进库，看板的 ``<img>`` 因此 404，页面上是一排碎图。
     """
     error = ""
+    is_x = provider_kind(provider) == "x" or provider == X_PROVIDER
     SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)  # 首轮采集时 _db() 还没建过目录
     for attempt in range(2):
         path = SCREENSHOT_DIR / f"{provider}-{int(time.time())}.png"
         try:
             await _force_repaint(page)
-            if provider_kind(provider) == "x" or provider == X_PROVIDER:
+            if is_x:
                 clip = await _x_screenshot_clip(page)
-                if clip is None:
-                    raise RuntimeError("X screenshot DOM boundary unavailable")
-                await _x_screenshot_via_cdp(page, path, clip)
-            else:
-                await page.screenshot(path=str(path), full_page=True, timeout=SCREENSHOT_TIMEOUT_MS)
+                if clip is not None:
+                    try:
+                        await _x_screenshot_via_cdp(page, path, clip)
+                        return path, ""
+                    except Exception as exc:
+                        LOG.warning("X timeline screenshot failed, trying viewport: %s", exc)
+            await page.screenshot(path=str(path), full_page=not is_x, timeout=SCREENSHOT_TIMEOUT_MS)
             return path, ""
         except Exception as exc:  # noqa: BLE001 - 截图失败不影响本轮采集结果
             error = f"screenshot: {type(exc).__name__}: {str(exc)[:200]}"
