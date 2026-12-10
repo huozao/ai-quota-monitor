@@ -122,6 +122,7 @@ services:
 
 1. **Docker 守护进程与容器自动拉起**：
    - 容器设置了 `restart: unless-stopped`，Docker 随 WSL 启动后自动拉起 `quota-monitor`。
+   - WebDock2 的宿主机单元来自 `huozao/webdock` 的 `deploy/laptop/webdock.service`。正常关闭时用 `docker compose stop --timeout=4` 停止容器。下次启动前仅清理 Compose 项目 `webdock` 下状态为 `dead` 的容器，再按现有镜像 pin 拉起。清理命令保留采集数据库和浏览器数据卷。
 2. **Xvfb 残留锁自动探测与安全清理**：
    - 非正常断电可能在容器层残留 `/tmp/.X101-lock` 和 `/tmp/.X11-unix/X101`。
    - `docker/quota-entrypoint.sh` 在启动前探测锁持有的 PID，**仅当该 PID 不存在或处于 Zombie 状态时才执行安全清理**，杜绝了误删正在运行的 X 服务的风险，同时避免因陈旧锁导致 Xvfb 起不来而假死。
@@ -314,7 +315,16 @@ services:
 
 ---
 
-## 9. 交接现状快照（2026-12-05 实测）
+## 9. 交接与生产验收
+
+### 2026-12-10 WebDock2 计划重启故障
+
+- **原因**：12 月 9 日 Windows Update 的计划重启走了 WSL 关机流程。旧单元执行 `docker compose down`，在删除 `quota-monitor` 时遇到 WSL 关机超时，容器留下 `Dead / marked for removal` 状态。之后 Compose 启动失败，WebDock2 的配额 API 端口没有监听，txecs 反向代理无法取得数据。整机直接断电通常不会执行这段关机流程，因此此前断电恢复成功与这次故障可以同时成立。
+- **部署证据**：GitHub `huozao/webdock` 的 `main` 提交 `9af5fdffc2c5d2879a83e0dc2bbd12959e864f03` 包含第 4 节的宿主机单元修复。WebDock2 上单元文件与该提交按 SHA256 核对一致，systemd 已加载，无待重载变更。12 月 10 日 16:45（UTC+8）的日志记录了 `quota-monitor` 重新创建并启动。接手复核时 `webdock`、`quota-monitor` 均为 `healthy`，项目中没有残留的 `Dead` 容器。采集镜像继续运行 `sha-7069e547a97788159568122d9f0631396c631158`。
+- **数据和页面**：WebDock2 本地 `/healthz` 和 txecs 隧道探针均返回 200，CDP 9224、9225 已就绪。通过 txecs 隧道读取真实历史、截图和趋势图，在隔离 Chromium 中用已部署的控制台 HTML 渲染，验证首屏显示主 Codex 的 5 小时及周剩余额度。21:08（UTC+8）的自然采集为 `healthy`。公网入口确认会跳转登录，仍待验证登录后的公网端到端访问及下一次 Windows 计划重启的自愈。
+- **现有采集缺口**：辅 Codex 自本次故障前已出现 `partial`，目前仍无可确认的剩余额度数字。两个 X 观察位恢复轮询后持续出现 `schema_changed`，截图报 `X screenshot DOM boundary unavailable`。后续从现有页面和采集证据确认时间线为何缺少可识别的帖子节点，再决定是否修改解析或截图逻辑。
+
+### 2026-12-05 多 X 休眠唤醒验收快照
 
 供后续新会话快速核对当前生产状态与运行边界：
 
