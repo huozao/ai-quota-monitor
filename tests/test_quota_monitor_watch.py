@@ -188,17 +188,22 @@ def test_read_posts_supports_semantic_articles_without_test_ids_or_time():
                 page = await browser.new_page()
                 await page.set_content("""
                     <main>
-                      <article>
+                      <div role="article">
                         <a href="/author/status/2130209164953841732">Dec 8</a>
-                        <div role="link"><div dir="auto" class="whitespace-pre-wrap"><span hidden>Limits reset today</span></div></div>
-                        <div role="link">
-                          <a href="/quoted/status/2130209164953841733"></a>
-                          <article><a href="/quoted/status/2130209164953841733">Dec 8</a>
-                            <div dir="auto" lang="en">Quoted text</div>
-                          </article>
-                        </div>
-                        <a href="/author/status/2130209164953841732/analytics">views</a>
-                      </article>
+                        <article role="none">
+                          <div role="link">
+                            <div dir="auto" class="whitespace-pre-wrap"><span hidden>Limits reset today</span></div>
+                          </div>
+                          <div role="link">
+                            <a href="/quoted/status/2130209164953841733"></a>
+                            <article>
+                              <a href="/quoted/status/2130209164953841733">Dec 8</a>
+                              <div dir="auto" lang="en">Quoted text</div>
+                            </article>
+                          </div>
+                          <a href="/author/status/2130209164953841732/analytics">views</a>
+                        </article>
+                      </div>
                       <article data-testid="tweet">
                         <a href="/legacy/status/123"><time datetime="2026-12-07T08:00:00Z">Dec 7</time></a>
                         <div data-testid="tweetText">Legacy text</div>

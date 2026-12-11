@@ -400,7 +400,8 @@ def _parse(provider: str, text: str) -> tuple[dict[str, Any], float, str]:
 
 
 # X 的新旧页面都按独立帖子节点提取。外层帖子的正文、时间与永久链接不能从引用卡片借用。
-POST_SELECTOR = ":is(article, [role='article'], [data-testid='tweet'])"
+# X 也会在 role=article 帖子内用 article role=none 包正文，该容器不单独划分帖子。
+POST_SELECTOR = ":is(article:not([role='none'], [role='presentation']), [role='article'], [data-testid='tweet'])"
 _POST_JS = r"""
 els => {
   const selector = POST_SELECTOR;
