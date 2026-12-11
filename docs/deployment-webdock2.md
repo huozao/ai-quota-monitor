@@ -323,6 +323,13 @@ services:
 
 ## 9. 交接与生产验收
 
+### 2026-12-11 Codex Free 月额度上线验收
+
+- **代码与发布**：`ai-quota-monitor` `main` 提交 `011b6d448474b780424094e3d908da4417e32a1e`；GitHub Actions 发布运行 `48734337281` 的测试与镜像构建均成功。WebDock2 固定运行镜像 `ghcr.io/huozao/ai-quota-monitor:sha-011b6d448474b780424094e3d908da4417e32a1e`，镜像摘要 `sha256:f9cc47d0ea34d19e7cf09df8c2af1a1cd7346e10aa0ac8cf9e22b824edcdbcf3`，容器于 2026-12-11 07:18 UTC 启动。
+- **配置部署**：infra `main` 提交 `204709a6881b8e04866300ca25341fdb2fc321cf` 更新 WebDock2 的 SOPS 镜像 pin 和 txecs 控制台。WebDock2 通过 `scripts/render.sh webdock2` 渲染后，只重建 `quota-monitor`，浏览器 profile、SQLite 和截图卷保持原挂载。txecs 从 `main` 快进后运行 Tencent `apply.sh`；看板文件 SHA256 为 `8416d70ba6132ef188aa64b75f4bc3860600b0a37696c51c714fac2c8abe9244`，与仓库正本一致，权限 `root:www-data 0640`，`nginx -t` 通过且服务 active。
+- **采集验收**：WebDock2 `/healthz` 返回 `ok=true`、采集任务存活、CDP 9224/9225 均为 true。上线后自然轮询记录 `codex` capture `12501` 和 `codex_2` capture `12504` 均为 `healthy`。Plus 主账号仍有 5 小时 `80%`、周额度 `82%` 两项；`www.nada.cn` 的 ChatGPT Free 页面识别为 `window=monthly`、剩余 `81%`、已用 `19%`，重置 `2027-01-10T05:18:44.795152+00:00`，卡片仅有月额度指标，周额度字段为空。API 中该记录 `confidence=1.0` 并包含同轮截图链接。
+- **验证边界**：以上证明生产采集 API、真实账号页面解析和已部署静态文件版本一致。此次未通过公网未认证页面验证 Authelia 登录后的浏览器视觉体验；也未触发手动采集或更改浏览器休眠设置。
+
 ### 2026-12-10 WebDock2 计划重启故障
 
 - **原因**：12 月 9 日 Windows Update 的计划重启走了 WSL 关机流程。旧单元执行 `docker compose down`，在删除 `quota-monitor` 时遇到 WSL 关机超时，容器留下 `Dead / marked for removal` 状态。之后 Compose 启动失败，WebDock2 的配额 API 端口没有监听，txecs 反向代理无法取得数据。整机直接断电通常不会执行这段关机流程，因此此前断电恢复成功与这次故障可以同时成立。
