@@ -404,11 +404,11 @@ POST_SELECTOR = ":is(article, [role='article'], [data-testid='tweet'])"
 _POST_JS = r"""
 els => {
   const selector = POST_SELECTOR;
-  const posts = new Map();
-  for (const el of els) {
-    if (el.parentElement?.closest(selector)) continue;
-    const owned = css => [...el.querySelectorAll(css)].filter(node =>
-      node.closest(selector) === el && !el.contains(node.closest('[role="link"]')));
+  const quoteSelector = ':is([role="link"]:has(' + selector + '), [data-testid="quoteTweet"], .embedded-tweet)';
+  const ownedBy = (el, css) => [...el.querySelectorAll(css)].filter(node =>
+    node.closest(selector) === el && !el.contains(node.closest(quoteSelector)));
+  const postLink = el => {
+    const owned = css => ownedBy(el, css);
     const links = owned('a[href*="/status/"]').flatMap(anchor => {
       const href = anchor.getAttribute('href');
       if (!URL.canParse(href, 'https://x.com')) return [];
@@ -418,14 +418,42 @@ els => {
           || !match) return [];
       return [{ handle: match[1], id: match[2], time: anchor.querySelector('time[datetime]') }];
     });
-    const link = links.find(item => item.time) || links[0];
+    return links.find(item => item.time) || links[0];
+  };
+  const postUrl = link => 'https://x.com/' + link.handle + '/status/' + link.id;
+  const postText = el => {
+    const candidates = ["[data-testid='tweetText']", ".whitespace-pre-wrap", "[lang][dir='auto']"];
+    for (const css of candidates) {
+      const text = ownedBy(el, css)
+        .map(node => node.innerText?.trim() || node.textContent?.trim())
+        .find(Boolean);
+      if (text) return text.slice(0, 600);
+    }
+    return '';
+  };
+  const posts = new Map();
+  for (const el of els) {
+    if (el.parentElement?.closest(selector)) continue;
+    const link = postLink(el);
     if (!link || posts.has(link.id)) continue;
-    const body = owned("[data-testid='tweetText']")[0] || owned("[lang][dir='auto']")[0];
+    const quote = el.querySelector(quoteSelector + ' ' + selector);
+    const quotedLink = quote ? postLink(quote) : null;
+    const quotedText = quotedLink ? postText(quote) : '';
+    const mediaNodes = ownedBy(el,
+      'video, [data-testid="videoPlayer"], [data-testid="tweetPhoto"], img[src*="pbs.twimg.com/media/"]');
+    const path = '/' + link.handle + '/status/' + link.id + '/';
+    const hasLinkedMedia = ownedBy(el, 'a[href*="/status/"]').some(anchor =>
+      ['photo/', 'video/'].some(kind => anchor.getAttribute('href').startsWith(path + kind))
+      && anchor.querySelector('img, video'));
     posts.set(link.id, {
-      url: 'https://x.com/' + link.handle + '/status/' + link.id,
+      url: postUrl(link),
       posted_at: link.time?.getAttribute('datetime') || '',
       author: '@' + link.handle,
-      text: body ? body.innerText.slice(0, 600) : '',
+      text: postText(el),
+      has_media: mediaNodes.length > 0 || hasLinkedMedia,
+      quoted_post: quotedText
+        ? { url: postUrl(quotedLink), author: '@' + quotedLink.handle, text: quotedText }
+        : null,
     });
     if (posts.size >= LIMIT) break;
   }
@@ -451,13 +479,19 @@ async def _read_posts(page: Any) -> list[dict[str, Any]]:
         pid = post_id(href)
         if not pid:
             continue
-        posts.append({
+        text = (item.get("text") or "").strip()
+        content_status = "text" if text else ("media_only" if item.get("has_media") else "unreadable")
+        post = {
             "id": pid,
             "url": f"https://x.com{href}" if href.startswith("/") else href,
             "posted_at": item.get("posted_at") or _post_timestamp(pid),
             "author": item.get("author") or "",
-            "text": (item.get("text") or "").strip(),
-        })
+            "text": text,
+            "content_status": content_status,
+        }
+        if quoted := item.get("quoted_post"):
+            post["quoted_post"] = quoted
+        posts.append(post)
     return posts
 
 
@@ -502,6 +536,8 @@ async def _parse_posts(
             item["text_zh"] = await translate_text(txt)
 
     await asyncio.gather(*[_attach_meta(p) for p in posts])
+    if any(not post.get("text") and post.get("content_status") != "media_only" for post in posts):
+        return {"account": resolved_account, "posts": posts}, 0.5, "partial"
     return {"account": resolved_account, "posts": posts}, 0.9, "healthy"
 
 
@@ -690,7 +726,7 @@ def build_quota_card(item: dict[str, Any]) -> dict[str, Any]:
             "icon": "🐦",
             "title": title,
             "status": status,
-            "status_label": STATUS_LABELS.get(status, status),
+            "status_label": "部分帖子正文未提取" if status == "partial" else STATUS_LABELS.get(status, status),
             "status_color": "ok" if status == "healthy" else "warn",
             "account": account,
             "posts": posts,
@@ -1065,7 +1101,7 @@ async def _capture(page: Any, provider: str) -> dict[str, Any]:
             try:
                 conn_prev = _db()
                 prev_row = conn_prev.execute(
-                    "SELECT fields_json FROM captures WHERE provider=? AND status='healthy' ORDER BY id DESC LIMIT 1",
+                    "SELECT fields_json FROM captures WHERE provider=? AND status IN ('healthy','partial') ORDER BY id DESC LIMIT 1",
                     (provider,),
                 ).fetchone()
                 conn_prev.close()
@@ -1185,7 +1221,7 @@ async def _capture(page: Any, provider: str) -> dict[str, Any]:
     # 因此过了保留期被清掉采集明细也不会重复推送。
     new_posts: list[dict[str, Any]] = []
     watch_handle = _x_handle(provider, fields)
-    if (provider_kind(provider) == "x" or provider == X_PROVIDER) and status == "healthy":
+    if (provider_kind(provider) == "x" or provider == X_PROVIDER) and status in ("healthy", "partial"):
         for item in alertable_posts(fields.get("posts", []), datetime.now(timezone.utc),
                                     keywords=X_KEYWORDS, max_age_hours=X_MAX_AGE_HOURS):
             if record_event_once(conn, f"x:{watch_handle}:{item['id']}", provider, captured_at, item):

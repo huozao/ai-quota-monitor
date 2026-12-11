@@ -324,9 +324,15 @@ services:
 - **数据和页面**：WebDock2 本地 `/healthz` 和 txecs 隧道探针均返回 200，CDP 9224、9225 已就绪。通过 txecs 隧道读取真实历史、截图和趋势图，在隔离 Chromium 中用已部署的控制台 HTML 渲染，验证首屏显示主 Codex 的 5 小时及周剩余额度。21:08（UTC+8）的自然采集为 `healthy`。公网入口确认会跳转登录，仍待验证登录后的公网端到端访问及下一次 Windows 计划重启的自愈。
 - **当时的采集缺口**：辅 Codex 自本次故障前已出现 `partial`，无可确认的剩余额度数字。两个 X 观察位恢复轮询后持续出现 `schema_changed`，截图报 `X screenshot DOM boundary unavailable`。兼容处理见下节。
 
+### X 正文、媒体和引用
+
+- 2026-12-11 02:19（UTC+8）起，两个观察位均出现帖子链接和整页文字存在、逐帖正文为空的记录。看板旧版会把空正文显示成纯图片或视频。自然采集期间抓取的 DOM 确认，正文与引用仍在各自的 `article` 中，正文有 `whitespace-pre-wrap` 语义样式。
+- 正文提取以帖子边界为限，兼容旧标记和语义正文节点。渲染文字为空时，从已识别的正文节点读取文本。引用文字和作者由 `quoted_post` 单独提供，关键词提醒只匹配主帖正文。
+- `content_status` 标识 `text`、`media_only` 或 `unreadable`。有未读出正文的帖子时，采集标记为 `partial` 并继续保存同轮截图。已提取并符合条件的主帖仍可触发去重后的提醒。历史空正文在看板提示查看现场或原帖。
+
 ### 2026-12-10 X 观察位恢复与截图取证
 
-- **当前部署**：生产镜像固定在 `sha-413c48621bbfa4b7b7eacc919e09eca1d7a6b9ca`，GHCR 摘要为 `sha256:41f6279c51bdc7658858006ecdf1f7a4702171ed351513f68a4072198b8fee50`，GitHub 发布运行号为 `48556631790`。WebDock2 从 infra `main` 提交 `57644afea75774cf34e6c0e81878c89e08b21078` 渲染 SOPS 配置，21:32（UTC+8）仅重建 `quota-monitor`。主 `webdock` 容器没有重启。
+- **当时部署**：生产镜像为 `sha-413c48621bbfa4b7b7eacc919e09eca1d7a6b9ca`，GHCR 摘要为 `sha256:41f6279c51bdc7658858006ecdf1f7a4702171ed351513f68a4072198b8fee50`，GitHub 发布运行号为 `48556631790`。WebDock2 从 infra `main` 提交 `57644afea75774cf34e6c0e81878c89e08b21078` 渲染 SOPS 配置，21:32（UTC+8）仅重建 `quota-monitor`。主 `webdock` 容器没有重启。
 - X 可在缺少 `data-testid=tweet`、`tweetText` 和 `time` 的情况下完整显示帖子。采集器兼容旧结构与语义化 `article`，以正文节点和 X 帖子永久链接识别帖子，跳过嵌套引用。时间优先取 `time[datetime]`，否则从永久链接中的 Snowflake 帖子 ID 还原 UTC 时间。告警继续执行时间窗口和帖子 ID 去重。
 - 截图与解析状态独立。时间线边界可用时保留裁剪截图，边界缺失或 CDP 裁剪失败时保存当前浏览器视口。只要 PNG 成功落盘，异常记录也通过 `screenshot_url` 展示同一轮现场。页面已关闭或浏览器完全无法截图时，记录错误并省略截图链接。历史缺图仍保持缺图。
 - **生产验收**：上线后的首轮自然采集在 21:32–21:33（UTC+8）写入。两个 X 目标均为 `healthy`，各有 6 条帖子。经 txecs 隧道核对 `/v1/quota/latest` 与历史接口，两个同轮 PNG 均返回 200。隔离 Chromium 使用线上 HTML 和真实生产响应，确认两张 X 卡片均显示帖子和截图。
@@ -334,7 +340,7 @@ services:
 
 ### 2026-12-05 多 X 休眠唤醒验收快照
 
-以下为 12 月 5 日的验收证据。当前 X 部署以 12 月 10 日记录为准。
+以下为 12 月 5 日的验收证据。
 
 - **生产部署版本**：
   - `ai-quota-monitor` 生产运行镜像：`ghcr.io/huozao/ai-quota-monitor:sha-7069e547a97788159568122d9f0631396c631158`（`healthy`；修复多 X 观察位休眠唤醒死锁，后续纯文档提交不改变运行代码）

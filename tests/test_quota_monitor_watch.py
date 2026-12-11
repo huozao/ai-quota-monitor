@@ -155,6 +155,28 @@ def test_schema_changed_capture_serves_viewport_screenshot(data_dir):
     assert quota_app.screenshot(record["id"]).path == str(result["screenshot_path"])
 
 
+def test_partial_capture_keeps_screenshot_and_notifies_verified_text(data_dir, sent, monkeypatch):
+    async def translate(text):
+        return None
+
+    monkeypatch.setattr(quota_app, "translate_text", translate)
+    page = FakeXPage([
+        _fresh("", "111"),
+        _fresh("Limits reset", "222"),
+        _fresh("", "333") | {"has_media": True},
+    ])
+
+    result = asyncio.run(quota_app._capture(page, quota_app.X_PROVIDER))
+
+    assert result["status"] == "partial"
+    assert [p["content_status"] for p in result["fields"]["posts"]] == ["unreadable", "text", "media_only"]
+    assert [p["id"] for p in sent] == ["222"]
+    assert result["screenshot_path"].is_file()
+    card = quota_app.latest(include_disabled=True)["providers"][quota_app.X_PROVIDER]["card"]
+    assert card["status_label"] == "部分帖子正文未提取"
+    assert card["screenshot_url"]
+
+
 @pytest.mark.skipif(not which("google-chrome"), reason="需要本机 Chromium 浏览器验证 X DOM")
 def test_read_posts_supports_semantic_articles_without_test_ids_or_time():
     from patchright.async_api import async_playwright
@@ -168,7 +190,7 @@ def test_read_posts_supports_semantic_articles_without_test_ids_or_time():
                     <main>
                       <article>
                         <a href="/author/status/2130209164953841732">Dec 8</a>
-                        <div dir="auto" lang="en">Limits reset today</div>
+                        <div role="link"><div dir="auto" class="whitespace-pre-wrap"><span hidden>Limits reset today</span></div></div>
                         <div role="link">
                           <a href="/quoted/status/2130209164953841733"></a>
                           <article><a href="/quoted/status/2130209164953841733">Dec 8</a>
@@ -183,7 +205,7 @@ def test_read_posts_supports_semantic_articles_without_test_ids_or_time():
                       </article>
                       <div role="article">
                         <a href="/media/status/2130209164953841734">Dec 8</a>
-                        <a href="/media/status/2130209164953841734/photo/1">Photo</a>
+                        <a href="/media/status/2130209164953841734/photo/1"><img alt="Photo"></a>
                       </div>
                       <article>
                         <a href="https://example.org/other/status/2130209164953841735">External link</a>
@@ -202,6 +224,12 @@ def test_read_posts_supports_semantic_articles_without_test_ids_or_time():
     ]
     assert posts[0]["posted_at"] == "2026-12-08T07:53:36.954000+00:00"
     assert posts[1]["posted_at"] == "2026-12-07T08:00:00Z"
+    assert posts[0]["quoted_post"] == {
+        "author": "@quoted",
+        "text": "Quoted text",
+        "url": "https://x.com/quoted/status/2130209164953841733",
+    }
+    assert posts[2]["content_status"] == "media_only"
 
 
 def test_capture_stores_posts_and_notifies_reset_hits_once(data_dir, sent):
