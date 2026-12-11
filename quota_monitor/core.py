@@ -109,11 +109,15 @@ CLAUDE_SECTIONS = (
     ("weekly", ("weekly limits", "this week")),
     ("", ("limit resets", "usage credits")),
 )
-CODEX_SECTIONS = (
-    ("five_hour", ("5-hour limit", "5 hour limit", "5 hour usage limit", "5-hour usage limit")),
-    ("weekly", ("weekly limit", "weekly usage limit")),
-    ("", ("credits remaining", "\ncredits", "credits")),
-)
+_CODEX_USAGE_LABELS = {
+    "5-hour limit": "five_hour",
+    "5 hour limit": "five_hour",
+    "5-hour usage limit": "five_hour",
+    "5 hour usage limit": "five_hour",
+    "weekly limit": "weekly",
+    "weekly usage limit": "weekly",
+    "monthly usage limit": "monthly",
+}
 
 
 def section_resets(
@@ -179,12 +183,31 @@ def claude_reset_sections(text: str) -> dict[str, Any]:
 
 
 def codex_reset_sections(text: str) -> dict[str, Any]:
-    """Codex 的 5 小时/周重置时间。页面在窗口未用满时不渲染该窗口的 Resets 行。"""
-    result = section_resets(text, CODEX_SECTIONS)
+    """按 Codex 实际额度标题提取窗口块，避免把说明文字误认成额度标题。"""
+    positions: list[tuple[str, int]] = []
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        key = _CODEX_USAGE_LABELS.get(line.strip().lower())
+        if key:
+            positions.append((key, offset))
+        offset += len(line)
+
+    blocks: dict[str, str] = {}
+    for index, (key, start) in enumerate(positions):
+        end = positions[index + 1][1] if index + 1 < len(positions) else len(text)
+        blocks[key] = text[start:end]
+
+    resets: dict[str, Any] = {"anchored": bool(positions), "blocks": blocks}
+    for key in ("five_hour", "weekly", "monthly"):
+        block = blocks.get(key, "")
+        match = _RESET_LINE.search(block)
+        resets[key] = match.group(1).strip().rstrip(".") if match else None
     return {
-        "anchored": result["anchored"],
-        "five_hour_reset": result.get("five_hour"),
-        "weekly_reset": result.get("weekly"),
+        "anchored": resets["anchored"],
+        "five_hour_reset": resets["five_hour"],
+        "weekly_reset": resets["weekly"],
+        "monthly_reset": resets["monthly"],
+        "blocks": blocks,
     }
 
 

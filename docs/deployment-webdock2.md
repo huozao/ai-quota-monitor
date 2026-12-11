@@ -173,6 +173,12 @@ services:
 
 ## 6. 排障取证与规范 (Runbook)
 
+- **Codex 套餐额度窗口**：Plus 页面通常显示 `5-hour limit` 与 `Weekly limit`；Free 页面可显示
+  `Monthly usage limit`、`Resets in ...` 和剩余百分比。采集器按独立额度标题分段，分别写入
+  `remaining` / `reset_at`、`weekly_remaining` / `weekly_reset_at` 或
+  `monthly_remaining` / `monthly_reset_at`，并为重置文案生成对应的 `_iso` 字段。Monthly-only
+  页有有效剩余百分比时状态为 `healthy`；API 卡片只显示适用的月额度项。不要把 `Usage limit resets`
+  下的 `weekly limit` 说明文字或 `History / Past 30 days` 当成周额度标题/周重置时间。
 - **判断是否前端 SPA 改版**：
   不要凭空猜测，直接读取当前数据库内保存的原始渲染文字：
   ```bash

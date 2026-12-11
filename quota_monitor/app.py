@@ -258,11 +258,12 @@ def _parse(provider: str, text: str) -> tuple[dict[str, Any], float, str]:
         resets = codex_reset_sections(text)
         five_block = resets.get("blocks", {}).get("five_hour", "")
         weekly_block = resets.get("blocks", {}).get("weekly", "")
+        monthly_block = resets.get("blocks", {}).get("monthly", "")
 
         # 优先从小节块中提取剩余额度（支持 100% remaining 与 100% left）；若小节未锚定则全页正则容错回退
         five_hour = re.search(r"([\d,.]+\s*%)\s*(?:remaining|left)", five_block, flags=re.I) if five_block else None
         if not five_hour:
-            five_hour = re.search(
+            five_hour = None if monthly_block else re.search(
                 r"5[\s-]*hour(?:\s*usage)?\s*limit.*?([\d,.]+\s*%)\s*(?:remaining|left)",
                 text,
                 flags=re.I | re.S,
@@ -270,11 +271,13 @@ def _parse(provider: str, text: str) -> tuple[dict[str, Any], float, str]:
 
         weekly = re.search(r"([\d,.]+\s*%)\s*(?:remaining|left)", weekly_block, flags=re.I) if weekly_block else None
         if not weekly:
-            weekly = re.search(
+            weekly = None if monthly_block else re.search(
                 r"weekly(?:\s*usage)?\s*limit.*?([\d,.]+\s*%)\s*(?:remaining|left)",
                 text,
                 flags=re.I | re.S,
             )
+
+        monthly = re.search(r"([\d,.]+\s*%)\s*(?:remaining|left)", monthly_block, flags=re.I) if monthly_block else None
 
         # Credits 提取：支持「credits remaining 0」以及「748 credits remaining」
         credits = re.search(
@@ -297,6 +300,14 @@ def _parse(provider: str, text: str) -> tuple[dict[str, Any], float, str]:
                 fields["weekly_used_percent"] = f"{100.0 - float(fields['weekly_remaining'].rstrip('%')):g}%"
             except ValueError:
                 pass
+        if monthly:
+            fields["monthly_remaining"] = monthly.group(1).strip()
+            try:
+                fields["monthly_used_percent"] = f"{100.0 - float(fields['monthly_remaining'].rstrip('%')):g}%"
+            except ValueError:
+                pass
+            if not (five_hour or weekly):
+                fields["window"] = "monthly"
         if credits:
             fields["credits_remaining"] = (credits.group(1) or credits.group(2)).strip()
         # ⚠️ 该写法自 2026-09-07 起改正：此前把周重置时间同时写进 reset_at，看板「5 小时
@@ -305,6 +316,8 @@ def _parse(provider: str, text: str) -> tuple[dict[str, Any], float, str]:
             fields["reset_at"] = resets["five_hour_reset"]
         if resets["weekly_reset"]:
             fields["weekly_reset_at"] = resets["weekly_reset"]
+        if resets["monthly_reset"]:
+            fields["monthly_reset_at"] = resets["monthly_reset"]
         resets_pos = text.lower().find("usage limit resets")
         if resets_pos >= 0:
             resets_section = text[resets_pos:]
@@ -327,7 +340,7 @@ def _parse(provider: str, text: str) -> tuple[dict[str, Any], float, str]:
             type_match = re.search(r"((?:full|weekly|5[\s-]*hour)\s*reset[^\n]*)", resets_section, flags=re.I)
             if type_match:
                 fields["resets_type"] = type_match.group(1).strip()
-        if not (five_hour or weekly):
+        if not (five_hour or weekly or monthly):
             status = "loading" if any(x in lowered for x in ("loading", "loading settings", "loading usage")) else "partial"
             return fields, 0.3, status
         return fields, min(1.0, 0.6 + 0.1 * len(fields)) if fields else 0.0, "healthy" if fields else "schema_changed"
@@ -628,6 +641,7 @@ def _with_absolute_resets(fields: dict[str, Any]) -> dict[str, Any]:
     for source, target in (
         ("reset_at", "reset_at_iso"),
         ("weekly_reset_at", "weekly_reset_at_iso"),
+        ("monthly_reset_at", "monthly_reset_at_iso"),
         ("resets_expires_at", "resets_expires_at_iso"),
     ):
         moment = normalize_reset(fields.get(source), now)
@@ -754,7 +768,8 @@ def build_quota_card(item: dict[str, Any]) -> dict[str, Any]:
 
     weekly_reset = _reset_phrase(fields, "weekly_reset_at")
 
-    metrics = [
+    has_monthly_only = fields.get("monthly_remaining") is not None and fields.get("remaining") is None and weekly_remaining is None
+    metrics = [] if has_monthly_only else [
         {
             "key": "5h",
             "label": "5h",
@@ -774,6 +789,18 @@ def build_quota_card(item: dict[str, Any]) -> dict[str, Any]:
             "reset_at": fields.get("weekly_reset_at"),
         },
     ]
+    if fields.get("monthly_remaining") is not None:
+        monthly_left = percent(fields.get("monthly_remaining"))
+        monthly_reset = _reset_phrase(fields, "monthly_reset_at")
+        metrics.append({
+            "key": "monthly",
+            "label": "月额度",
+            "value": fields["monthly_remaining"],
+            "color": _quota_color(monthly_left),
+            "note": f"重置 {monthly_reset}" if monthly_reset else "",
+            "reset_at_iso": fields.get("monthly_reset_at_iso"),
+            "reset_at": fields.get("monthly_reset_at"),
+        })
 
     extra_notes: list[dict[str, str]] = []
     if status != "healthy":
@@ -1941,6 +1968,8 @@ def _quota_public(fields: dict[str, Any]) -> dict[str, Any]:
         "remaining": fields.get("remaining"),
         "weekly_used": fields.get("weekly_used_percent"),
         "weekly_remaining": fields.get("weekly_remaining"),
+        "monthly_used": fields.get("monthly_used_percent"),
+        "monthly_remaining": fields.get("monthly_remaining"),
         "credits_remaining": fields.get("credits_remaining"),
         "resets_available": fields.get("resets_available"),
         "resets_expires_at": fields.get("resets_expires_at"),
@@ -1950,9 +1979,11 @@ def _quota_public(fields: dict[str, Any]) -> dict[str, Any]:
         "window": fields.get("window", ""),
         "reset_at": fields.get("reset_at"),
         "weekly_reset_at": fields.get("weekly_reset_at"),
+        "monthly_reset_at": fields.get("monthly_reset_at"),
         # 归一化后的绝对时间；前端优先用它，拿不到时才回退显示原始字符串。
         "reset_at_iso": fields.get("reset_at_iso"),
         "weekly_reset_at_iso": fields.get("weekly_reset_at_iso"),
+        "monthly_reset_at_iso": fields.get("monthly_reset_at_iso"),
         "session_state": fields.get("session_state"),
         # 观察位的字段；额度 provider 这两项为 None，前端据此区分要渲染哪种卡片。
         "account": fields.get("account"),

@@ -400,10 +400,27 @@ def test_codex_new_sections_anchored_and_relative_resets():
     assert res["anchored"] is True
     assert res["five_hour_reset"] == "5h 1m"
     assert res["weekly_reset"] == "3d 20h"
-
     now = datetime(2026, 10, 6, 12, 0, tzinfo=timezone.utc)
     t_5h = normalize_reset(res["five_hour_reset"], now)
     assert t_5h == datetime(2026, 10, 6, 17, 1, tzinfo=timezone.utc)
 
     t_weekly = normalize_reset(res["weekly_reset"], now)
     assert t_weekly == datetime(2026, 10, 10, 8, 0, tzinfo=timezone.utc)
+
+
+def test_codex_monthly_section_does_not_misread_reset_help_as_weekly():
+    text = (
+        "Monthly usage limit\n"
+        "Resets in 29d 23h\n"
+        "98% remaining\n"
+        "Usage limit resets\n"
+        "Use a reset to restore your 5-hour limit, weekly limit, or both\n"
+        "Available\n"
+        "0\n"
+        "History\n"
+        "Past 30 days\n"
+    )
+    resets = codex_reset_sections(text)
+    assert resets["monthly_reset"] == "29d 23h"
+    assert resets["weekly_reset"] is None
+    assert resets["five_hour_reset"] is None

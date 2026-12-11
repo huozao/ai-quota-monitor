@@ -668,6 +668,50 @@ def test_codex_new_schema_2026_10_capture_and_card(data_dir, monkeypatch):
     assert fields_sub["resets_available"] == 0
 
 
+def test_codex_free_monthly_allowance_capture_and_api_card(data_dir):
+    raw_monthly = (
+        "Usage\n"
+        "Track your usage and check your limits\n"
+        "Your plan\n"
+        "ChatGPT Free\n"
+        "$0 / month\n"
+        "Plan limits\n"
+        "Shared across Codex, Work, Workspace Agents, and ChatGPT for Excel.\n"
+        "Monthly usage limit\n"
+        "Resets in 29d 23h\n"
+        "98% remaining\n"
+        "Usage limit resets\n"
+        "Use a reset to restore your 5-hour limit, weekly limit, or both\n"
+        "Available\n"
+        "0\n"
+        "History\n"
+        "Past 30 days\n"
+        "No banked reset activity in the past 30 days\n"
+    )
+
+    capture = asyncio.run(quota_app._capture(FakePage(raw_monthly, screenshot_fails=0), "codex_2"))
+    assert capture["status"] == "healthy"
+    assert capture["fields"]["monthly_remaining"] == "98%"
+    assert capture["fields"]["monthly_used_percent"] == "2%"
+    assert capture["fields"]["monthly_reset_at"] == "29d 23h"
+    assert capture["fields"].get("monthly_reset_at_iso") is not None
+    assert "weekly_remaining" not in capture["fields"]
+    assert "weekly_reset_at" not in capture["fields"]
+
+    card = quota_app.build_quota_card(capture)
+    assert [metric["key"] for metric in card["metrics"]] == ["monthly"]
+    assert card["metrics"][0]["label"] == "月额度"
+    assert card["metrics"][0]["value"] == "98%"
+
+    history_item = quota_app.history(limit=10)["providers"]["codex_2"][0]
+    assert history_item["monthly_remaining"] == "98%"
+    assert history_item["monthly_reset_at_iso"] == capture["fields"]["monthly_reset_at_iso"]
+    assert history_item["card"]["metrics"][0]["key"] == "monthly"
+    trend = quota_app.provider_trend("codex_2", days=30)
+    assert trend.media_type == "image/png"
+    assert trend.body.startswith(b"\x89PNG\r\n\x1a\n")
+
+
 def test_cloudflare_and_challenge_blocked_detection(data_dir):
     cf_text = (
         "claude.ai\n"

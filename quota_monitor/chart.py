@@ -1,7 +1,7 @@
-"""周限额变化趋势曲线图生成模块。
+"""套餐额度变化趋势曲线图生成模块。
 
 使用 Pillow 轻量高性能绘制高清（2x Retina 采样）深色科技风折线图，
-展示周限额从 100% 逐步下降及发生周重置跃升的真实轨迹。
+展示当前账号额度从 100% 逐步下降及发生额度重置跃升的真实轨迹。
 """
 
 from __future__ import annotations
@@ -40,13 +40,15 @@ def _get_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
-def extract_weekly_points(
+def _extract_points(
     conn: sqlite3.Connection,
     provider: str,
     days: int = 7,
     tz: Any = timezone.utc,
+    remaining_key: str = "weekly_remaining",
+    used_key: str = "weekly_used_percent",
 ) -> list[tuple[datetime, float]]:
-    """从数据库中提取指定 provider 过去指定天数内的周限额剩余数据点。"""
+    """按一个额度字段提取指定时间范围内的剩余比例。"""
     rows = conn.execute(
         """
         SELECT captured_at, fields_json
@@ -66,11 +68,11 @@ def extract_weekly_points(
             if dt_utc < cutoff:
                 continue
             fields = json.loads(fields_json or "{}")
-            rem_str = fields.get("weekly_remaining")
+            rem_str = fields.get(remaining_key)
             if rem_str is not None:
                 val = float(str(rem_str).rstrip("%"))
-            elif fields.get("weekly_used_percent") is not None:
-                val = 100.0 - float(str(fields["weekly_used_percent"]).rstrip("%"))
+            elif fields.get(used_key) is not None:
+                val = 100.0 - float(str(fields[used_key]).rstrip("%"))
             else:
                 continue
             val = max(0.0, min(100.0, val))
@@ -83,6 +85,43 @@ def extract_weekly_points(
     return points
 
 
+def extract_weekly_points(
+    conn: sqlite3.Connection,
+    provider: str,
+    days: int = 7,
+    tz: Any = timezone.utc,
+) -> list[tuple[datetime, float]]:
+    """从数据库中提取周限额剩余数据点。"""
+    return _extract_points(conn, provider, days=days, tz=tz)
+
+
+def extract_monthly_points(
+    conn: sqlite3.Connection,
+    provider: str,
+    days: int = 30,
+    tz: Any = timezone.utc,
+) -> list[tuple[datetime, float]]:
+    """从数据库中提取月额度剩余数据点。"""
+    return _extract_points(
+        conn, provider, days=days, tz=tz,
+        remaining_key="monthly_remaining", used_key="monthly_used_percent",
+    )
+
+
+def _provider_trend_window(conn: sqlite3.Connection, provider: str) -> str:
+    row = conn.execute(
+        "SELECT fields_json FROM captures WHERE provider=? AND status='healthy' ORDER BY id DESC LIMIT 1",
+        (provider,),
+    ).fetchone()
+    try:
+        fields = json.loads(row[0] or "{}") if row else {}
+    except (TypeError, ValueError, IndexError):
+        fields = {}
+    if fields.get("monthly_remaining") is not None and fields.get("weekly_remaining") is None:
+        return "monthly"
+    return "weekly"
+
+
 def generate_weekly_trend_chart(
     provider: str,
     conn: sqlite3.Connection,
@@ -90,8 +129,16 @@ def generate_weekly_trend_chart(
     days: int = 7,
     tz: Any = timezone.utc,
 ) -> bytes:
-    """生成周限额剩余趋势图的 PNG 图片二进制数据。"""
-    points = extract_weekly_points(conn, provider, days=days, tz=tz)
+    """生成当前 provider 额度窗口趋势图的 PNG 图片二进制数据。"""
+    window = _provider_trend_window(conn, provider)
+    if window == "monthly":
+        points = extract_monthly_points(conn, provider, days=days, tz=tz)
+        window_label = "月额度"
+        reset_label = "月重置"
+    else:
+        points = extract_weekly_points(conn, provider, days=days, tz=tz)
+        window_label = "周限额"
+        reset_label = "周重置"
 
     SCALE = 2
     WIDTH, HEIGHT = 900 * SCALE, 440 * SCALE
@@ -117,7 +164,7 @@ def generate_weekly_trend_chart(
     font_badge = _get_font(12 * SCALE)
 
     display_title = title_label or provider
-    chart_title = f"周限额剩余变化趋势 · {display_title}"
+    chart_title = f"{window_label}剩余变化趋势 · {display_title}"
 
     # Y 轴网格线与刻度（0%, 25%, 50%, 75%, 100%）
     for y_pct in [0, 25, 50, 75, 100]:
@@ -152,7 +199,7 @@ def generate_weekly_trend_chart(
         x = PAD_L + int(PLOT_W * (dt.timestamp() - min_t) / span_t)
         y = PAD_T + PLOT_H - int(PLOT_H * min(100.0, max(0.0, val)) / 100.0)
         coords.append((x, y))
-        # 判定周重置跃升（剩余额度回升 >= 20%）
+        # 判定额度重置跃升（剩余额度回升 >= 20%）
         if prev_val is not None and val - prev_val >= 20.0:
             resets.append((x, dt, val))
         prev_val = val
@@ -166,10 +213,10 @@ def generate_weekly_trend_chart(
         img = Image.alpha_composite(img, area_layer)
         draw = ImageDraw.Draw(img)
 
-    # 周重置指示虚线与标签
+    # 额度重置指示虚线与标签
     for rx, rdt, rval in resets:
         draw.line([(rx, PAD_T), (rx, PAD_T + PLOT_H)], fill=(244, 189, 97, 180), width=1 * SCALE)
-        draw.text((rx + 4 * SCALE, PAD_T + 8 * SCALE), "♻ 周重置", fill=(244, 189, 97, 255), font=font_badge)
+        draw.text((rx + 4 * SCALE, PAD_T + 8 * SCALE), f"♻ {reset_label}", fill=(244, 189, 97, 255), font=font_badge)
 
     # 绘制主折线
     if len(coords) >= 2:
@@ -218,7 +265,7 @@ def generate_weekly_trend_chart(
         draw.text((PAD_L, PAD_T + PLOT_H + 10 * SCALE), only_date, fill=(145, 162, 187, 255), font=font_axis)
 
     # 顶部标题与副标题元信息
-    sub_title = f"当前周限额剩余: {latest_val:g}% (已用 {100 - latest_val:g}%) · 过去 {days} 天 · 采集点: {len(points)} 次"
+    sub_title = f"当前{window_label}剩余: {latest_val:g}% (已用 {100 - latest_val:g}%) · 过去 {days} 天 · 采集点: {len(points)} 次"
     draw.text((PAD_L, 22 * SCALE), chart_title, fill=(233, 239, 248, 255), font=font_title)
     draw.text((PAD_L, 48 * SCALE), sub_title, fill=(145, 162, 187, 255), font=font_sub)
 

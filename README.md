@@ -51,15 +51,29 @@ In daily report cards, manual resets and credits are rendered as compact notatio
 footnotes below the metrics grid, keeping provider title headers (`֎ Codex`, `✴️ Claude`, `∩ AGY`)
 clean, symmetrical, and uncluttered.
 
+## Codex plan allowance windows
+
+Codex usage pages can expose different plan windows. The collector supports the
+5-hour and weekly windows shown on Plus plans, and the monthly usage window shown
+on Free plans. Monthly captures use `monthly_remaining`, `monthly_used_percent`,
+`monthly_reset_at`, and normalized `monthly_reset_at_iso`; `/latest` and `/history`
+publish the same values and add a `monthly` entry to `card.metrics`. A Free-plan
+page with only a monthly window is considered healthy when that percentage parses.
+
+Manual `resets_available` remains a separate feature: it counts banked reset
+actions and is not the recurring monthly allowance. Monthly-only accounts do not
+show empty 5-hour or weekly metric placeholders. The console renders the metric
+from `card.metrics` and uses the public monthly fields as its legacy fallback.
+
 ## Weekly limit trends and notification cards
 
-The monitor tracks remaining quota progression over a 7-day rolling window:
-- **Descending Remaining Curve**: Displays weekly limit progression declining from 100% downward, with reset jump markers (`♻ 周重置`) when quotas are replenished back to 100%.
+The monitor tracks quota progression over a 7-day rolling window:
+- **Remaining Curve**: Displays the latest account window (weekly or monthly) declining from 100% downward, with reset jump markers when quotas return to 100%.
 - **Render Engine**: Generated via Pillow (`quota_monitor/chart.py`) using 2x Retina supersampling downsampled with Lanczos filtering, dark theme (`#0b1220`), and CJK font support.
 - **Endpoints**: Accessible at `/v1/quota/providers/{provider}/trend.png` and `/console/quota/api/providers/{provider}/trend.png`.
 - **Card ViewModel**: `build_quota_card` embeds `trend_url` alongside `screenshot_url`, ensuring the web console and notification channels share a unified model. Redundant "额度充足" labels are omitted when 5h quota is at 100%.
 - **Dual Collapsible Panels**: In Feishu daily report cards, visual evidence is organized into two collapsible panels (`collapsible_panel`, default collapsed):
-  1. `📈 点击展开周限额趋势图 (N 张)`
+  1. `📈 点击展开额度趋势图 (N 张)`
   2. `🖥️ 点击展开页面现场截图 (N 张)`
   This keeps message cards compact while allowing one-click expansion and native high-resolution image preview.
 - **Consistent Ordering**: Accounts are strictly ordered as Codex primary (`codex`) → Codex secondary (`codex_2`) → Claude (`claude`) → X watch (`x-thsottiaux`) across report text, trend charts, screenshots, and web console tabs.
