@@ -484,6 +484,57 @@ def _post_timestamp(post_id_value: str) -> str:
     return datetime.fromtimestamp(timestamp_ms / 1000, tz=timezone.utc).isoformat()
 
 
+_RESET_CLOCK = re.compile(
+    r"\bresets?\b(?:\s+(?:will|be|land[s]?|happen[s]?|coming|rolling|out|today|tomorrow|is|scheduled|for))*"
+    r"\s+(?:(by|at|around|before)\s+)?(?:(?:today|tomorrow)\s+)?"
+    r"(\d{1,2})(?::([0-5]\d))?\s*(am|pm)?\s*(PST|PDT|PT|Pacific(?: Time)?)\b"
+    r"(?:\s+(?:today|tomorrow))?(?=\s*(?:[.!?,;\n]|$))", re.I,
+)
+
+
+def _reset_note(post: dict[str, Any]) -> str:
+    """只按原帖的太平洋日期换算明确的重置时刻，不用采集日期。"""
+    text = str(post.get("text") or "")
+    match = _RESET_CLOCK.search(text)
+    if not match:
+        return ""
+    relation, hour, minute, period, zone = match.groups()
+    h = int(hour)
+    if period:
+        if not 1 <= h <= 12:
+            return ""
+        h = h % 12 + 12 * (period.lower() == "pm")
+    elif not minute or h > 23:
+        return ""
+    stamp = post.get("posted_at") or _post_timestamp(post_id(post.get("url")) or "")
+    try:
+        posted = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if posted.tzinfo is None:
+        return ""
+    offsets = {"PST": -8, "PDT": -7}
+    offset = offsets.get(zone.upper())
+    pacific = timezone(timedelta(hours=offset)) if offset else ZoneInfo("America/Los_Angeles")
+    date = posted.astimezone(pacific).date()
+    if "tomorrow" in text[match.start():match.end()].lower().split():
+        date += timedelta(days=1)
+    local = datetime(date.year, date.month, date.day, h, int(minute or 0), tzinfo=pacific)
+    if local.utcoffset() != local.replace(fold=1).utcoffset():
+        return ""
+    sgt = local.astimezone(ZoneInfo("Asia/Singapore"))
+    qualifier = {"by": "最迟 ", "before": "早于 ", "around": "约 "}.get((relation or "").lower(), "")
+    return f"新加坡时间：{qualifier}{sgt:%m/%d %H:%M} 重置"
+
+
+def _watch_note(post: dict[str, Any]) -> str:
+    note = _reset_note(post)
+    if not note and (quoted := post.get("quoted_post")):
+        if quoted_note := _reset_note(quoted):
+            return f"引用帖 · {quoted_note}"
+    return note
+
+
 async def _read_posts(page: Any) -> list[dict[str, Any]]:
     script = _POST_JS.replace("POST_SELECTOR", json.dumps(POST_SELECTOR)).replace("LIMIT", str(X_POST_LIMIT))
     items = await page.locator(POST_SELECTOR).evaluate_all(script)
@@ -734,6 +785,8 @@ def build_quota_card(item: dict[str, Any]) -> dict[str, Any]:
                 cached_zh = get_cached(p_copy["text"])
                 if cached_zh:
                     p_copy["text_zh"] = cached_zh
+            if note := _watch_note(p):
+                p_copy["text_zh"] = f"{p_copy.get('text_zh') or ''} 【{note}】".strip()
             posts.append(p_copy)
         return {
             "provider": provider,
@@ -1098,6 +1151,8 @@ async def _notify_post(item: dict[str, Any], screenshot_path: Path | None) -> No
         if len(zh_body) > 300:
             zh_body = zh_body[:300] + "…"
         segments.append({"kind": "text", "text": f"<font color='grey'>翻译：{zh_body}</font>"})
+    if note := _watch_note(item):
+        segments.append({"kind": "text", "text": note})
     segments.append({"kind": "text", "text": f"<font color='grey'>{item['url']}</font>"})
 
     await _notify(
@@ -1551,6 +1606,8 @@ def _watch_segments(item: dict[str, Any]) -> list[dict[str, Any]]:
         if len(zh_body) > 160:
             zh_body = zh_body[:160] + "…"
         segs.append({"kind": "text", "text": f"<font color='grey'>翻译：{zh_body}</font>"})
+    if note := _watch_note(latest):
+        segs.append({"kind": "text", "text": note})
     return segs
 
 
