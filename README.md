@@ -37,6 +37,13 @@ posts display the original English text as the primary content, followed by the 
 in subtle light grey small text (`<font color='grey'>` in Feishu markdown, `color: var(--muted); font-size: .82rem` in HTML).
 
 
+For explicit reset announcements such as `Reset lands by 8pm PST`,
+`quota_monitor/app.py` adds a Singapore time note to the web card translation
+and Feishu alerts and reports. PT follows Los Angeles daylight saving rules.
+PST and PDT use fixed offsets. The date defaults to the original Pacific posting
+date unless the announcement says tomorrow. Quoted posts use their own date.
+Raw posts and cached translations remain unchanged. See `tests/test_watch_sgt.py`.
+
 ## Usage limit resets
 
 For Codex (ChatGPT), the collector parses the "Usage limit resets" section in
