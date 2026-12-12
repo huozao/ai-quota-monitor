@@ -323,6 +323,15 @@ services:
 
 ## 9. 交接与生产验收
 
+### 2026-12-12 X 重置预告的新加坡时间
+
+- **版本定位**：应用 PR #1 合入 `8dafd419fda0351269e7bffa207a99b45b3b2348`，发布运行 [48984277450](https://github.com/huozao/ai-quota-monitor/actions/runs/48984277450)。运行版本以容器镜像和 infra 的 `QUOTA_IMAGE` 为准。后续仅改文档的 main 提交也会触发镜像构建，无需因此换版。
+- **部署**：infra PR #121 合入 `384d05336073c732f84e341d7532f1295c76d4ea`，解密比对仅镜像版本变化。WebDock2 快进 main 并运行 `scripts/render.sh webdock2` 后，22:18:45（UTC+8）只重建 quota-monitor，镜像摘要 `sha256:e4466abf956b7e170bd95c453d634b3a3fa1078ff32ab1f78a5afc19d6b192eb`。主 webdock 容器 ID 未变。render 提示浏览器 runtime.json 与镜像副本有差异，按宿主机权威规则保留现场。txecs 网页哈希与 infra main 一致，无需重发静态页。
+- **验收**：本地 92 项通过。容器 healthy，隧道健康检查通过，两个 CDP 均就绪。首轮自然采集 12798–12801 四个目标全部 healthy。线上 HTML 配合隧道历史响应在隔离 Chrome 渲染，旧记录 12795 和新记录 12799 均显示原帖及引用帖的“新加坡时间：最迟 12/12 12:00 重置”，对应 12 月 11 日的 “Reset lands by 8pm PST”。飞书即时提醒和日报仅模拟验证排版，待自然命中后验证真实送达。未验证登录后公网页面。
+- **展示约定**：`quota_monitor/app.py` 中 `_reset_note` 识别英文 reset 与明确时刻，按发帖时的太平洋日期计算，支持 today / tomorrow。PT 跟随洛杉矶夏令时，PST、PDT 分别固定为 UTC−8、UTC−7。保留 by 的“最迟”语义。无明确时区、缺少可靠日期或 PT 遇夏令时跳时或重复时刻时省略。仅支持已覆盖的句式，不推断任意日期或多次重置。
+- **证据与展示分离**：`_watch_note` 优先正文，回退到引用帖时标注来源，缺时间时用引用帖自身永久链接的 Snowflake。网页用 `build_quota_card` 的 `card.posts[].text_zh` 副本，历史记录可直接显示。即时提醒和日报通过 `_notify_post`、`_watch_segments` 独立追加备注。不要将备注写入原始翻译、缓存或去重键。日报仍只展示最近一条符合条件的帖子。
+- **复核方法**：先跑 `python -m pytest -q tests/test_watch_sgt.py`。线上先核对镜像和健康，再查 `/v1/quota/latest` 与看板实际读取的 `/v1/quota/history?limit=150`。小 limit 可能导致部分目标列表为空。排查时区分原帖发布日期、采集时间和重置截止时间，不靠重发旧帖验证。
+
 ### 2026-12-11 Codex Free 月额度上线验收
 
 - **代码与发布**：`ai-quota-monitor` `main` 提交 `011b6d448474b780424094e3d908da4417e32a1e`；GitHub Actions 发布运行 `48734337281` 的测试与镜像构建均成功。WebDock2 固定运行镜像 `ghcr.io/huozao/ai-quota-monitor:sha-011b6d448474b780424094e3d908da4417e32a1e`，镜像摘要 `sha256:f9cc47d0ea34d19e7cf09df8c2af1a1cd7346e10aa0ac8cf9e22b824edcdbcf3`，容器于 2026-12-11 07:18 UTC 启动。
