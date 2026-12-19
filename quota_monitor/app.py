@@ -10,6 +10,7 @@ import random
 import re
 import sqlite3
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
@@ -193,12 +194,32 @@ def _db() -> sqlite3.Connection:
           screenshot_sha256 TEXT, error TEXT, reset_key TEXT
         )"""
     )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS notifications (
+          id INTEGER PRIMARY KEY,
+          sent_at TEXT NOT NULL,
+          event TEXT NOT NULL,
+          level TEXT NOT NULL,
+          dedup_key TEXT NOT NULL,
+          title TEXT NOT NULL,
+          subtitle TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          payload_json TEXT NOT NULL,
+          status TEXT NOT NULL,
+          http_status INTEGER,
+          response_excerpt TEXT NOT NULL,
+          error TEXT NOT NULL
+        )"""
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_notifications_sent_at ON notifications(sent_at)"
+    )
     conn.commit()
     return conn
 
 
 def _prune_expired(conn: sqlite3.Connection, *, now: datetime | None = None) -> int:
-    """删除超过保留期的采集记录及其截图，避免历史卷无限增长。"""
+    """删除超过保留期的采集记录、截图及通知日志，避免历史卷无限增长。"""
     moment = now or datetime.now(timezone.utc)
     cutoff = (moment.astimezone(timezone.utc) - timedelta(days=RETENTION_DAYS)).isoformat()
     rows = conn.execute(
@@ -217,8 +238,80 @@ def _prune_expired(conn: sqlite3.Connection, *, now: datetime | None = None) -> 
             LOG.warning("failed to remove expired screenshot capture_id=%s", row["id"])
     if rows:
         conn.execute("DELETE FROM captures WHERE captured_at < ?", (cutoff,))
+    notif_deleted = conn.execute(
+        "DELETE FROM notifications WHERE sent_at < ?", (cutoff,)
+    ).rowcount
+    if rows or notif_deleted:
         conn.commit()
     return len(rows)
+
+
+def _record_notification(
+    *,
+    event: str,
+    level: str,
+    dedup_key: str,
+    title: str,
+    subtitle: str,
+    summary: str,
+    log_payload: dict[str, Any],
+    status: str,
+    http_status: int | None = None,
+    response_excerpt: str = "",
+    error: str = "",
+    sent_at: str | None = None,
+) -> None:
+    """持久化飞书通知摘要（不含截图 base64 与凭据），便于事后复查。"""
+    try:
+        conn = _db()
+        try:
+            conn.execute(
+                """INSERT INTO notifications(
+                  sent_at, event, level, dedup_key, title, subtitle, summary,
+                  payload_json, status, http_status, response_excerpt, error
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    sent_at or _utc_now(),
+                    event,
+                    level,
+                    dedup_key,
+                    title,
+                    subtitle,
+                    summary,
+                    json.dumps(log_payload, ensure_ascii=False),
+                    status,
+                    http_status,
+                    response_excerpt[:500],
+                    error[:500],
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as exc:
+        LOG.warning("failed to persist notification log event=%s reason=%s", event, type(exc).__name__)
+
+
+def _serialize_notification_row(row: sqlite3.Row) -> dict[str, Any]:
+    try:
+        payload = json.loads(row["payload_json"])
+    except (TypeError, ValueError):
+        payload = {}
+    return {
+        "id": row["id"],
+        "sent_at": row["sent_at"],
+        "event": row["event"],
+        "level": row["level"],
+        "dedup_key": row["dedup_key"],
+        "title": row["title"],
+        "subtitle": row["subtitle"],
+        "summary": row["summary"],
+        "status": row["status"],
+        "http_status": row["http_status"],
+        "response_excerpt": row["response_excerpt"],
+        "error": row["error"],
+        "payload": payload,
+    }
 
 
 def _parse(provider: str, text: str) -> tuple[dict[str, Any], float, str]:
@@ -484,27 +577,48 @@ def _post_timestamp(post_id_value: str) -> str:
     return datetime.fromtimestamp(timestamp_ms / 1000, tz=timezone.utc).isoformat()
 
 
-_RESET_CLOCK = re.compile(
-    r"\bresets?\b(?:\s+(?:will|be|land[s]?|happen[s]?|coming|rolling|out|today|tomorrow|is|scheduled|for))*"
-    r"\s+(?:(by|at|around|before)\s+)?(?:(?:today|tomorrow)\s+)?"
-    r"(\d{1,2})(?::([0-5]\d))?\s*(am|pm)?\s*(PST|PDT|PT|Pacific(?: Time)?)\b"
-    r"(?:\s+(?:today|tomorrow))?(?=\s*(?:[.!?,;\n]|$))", re.I,
+_SENTENCE_SPLIT = re.compile(r"(?:[.!?](?=\s|$)|[\n;])+")
+_RESET_KEYWORD = re.compile(r"\breset(?:s|ting)?\b", re.I)
+_EXPLICIT_DATE_OR_WEEKDAY = re.compile(
+    r"\b(?:mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:r(?:s(?:day)?)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|"
+    r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|"
+    r"sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2})\b|\b\d{1,2}/\d{1,2}\b",
+    re.I,
+)
+_RESET_TIME_TOKEN = re.compile(
+    r"(?:\b(by|at|around|before)\s+)?"
+    r"(?:(today|tomorrow)\s+)?"
+    r"(?:(by|at|around|before)\s+)?"
+    r"(\d{1,2})(?::([0-5]\d))?\s*(am|pm)?\s*"
+    r"(PST|PDT|PT|Pacific(?:\s+Time)?|EST|EDT|ET|Eastern(?:\s+Time)?|UTC|GMT)\b"
+    r"(?:\s+(today|tomorrow)\b)?",
+    re.I,
 )
 
 
+def _resolve_reset_tz(zone: str) -> tzinfo | None:
+    normalized = " ".join(zone.upper().split())
+    fixed = {
+        "PST": -8,
+        "PDT": -7,
+        "EST": -5,
+        "EDT": -4,
+        "UTC": 0,
+        "GMT": 0,
+    }
+    if normalized in fixed:
+        return timezone(timedelta(hours=fixed[normalized]))
+    if normalized in {"PT", "PACIFIC", "PACIFIC TIME"}:
+        return ZoneInfo("America/Los_Angeles")
+    if normalized in {"ET", "EASTERN", "EASTERN TIME"}:
+        return ZoneInfo("America/New_York")
+    return None
+
+
 def _reset_note(post: dict[str, Any]) -> str:
-    """只按原帖的太平洋日期换算明确的重置时刻，不用采集日期。"""
+    """只按原帖发布日在源时区的日期换算明确的重置时刻，不用采集日期。"""
     text = str(post.get("text") or "")
-    match = _RESET_CLOCK.search(text)
-    if not match:
-        return ""
-    relation, hour, minute, period, zone = match.groups()
-    h = int(hour)
-    if period:
-        if not 1 <= h <= 12:
-            return ""
-        h = h % 12 + 12 * (period.lower() == "pm")
-    elif not minute or h > 23:
+    if not text:
         return ""
     stamp = post.get("posted_at") or _post_timestamp(post_id(post.get("url")) or "")
     try:
@@ -513,18 +627,50 @@ def _reset_note(post: dict[str, Any]) -> str:
         return ""
     if posted.tzinfo is None:
         return ""
-    offsets = {"PST": -8, "PDT": -7}
-    offset = offsets.get(zone.upper())
-    pacific = timezone(timedelta(hours=offset)) if offset else ZoneInfo("America/Los_Angeles")
-    date = posted.astimezone(pacific).date()
-    if "tomorrow" in text[match.start():match.end()].lower().split():
-        date += timedelta(days=1)
-    local = datetime(date.year, date.month, date.day, h, int(minute or 0), tzinfo=pacific)
-    if local.utcoffset() != local.replace(fold=1).utcoffset():
-        return ""
-    sgt = local.astimezone(ZoneInfo("Asia/Singapore"))
-    qualifier = {"by": "最迟 ", "before": "早于 ", "around": "约 "}.get((relation or "").lower(), "")
-    return f"新加坡时间：{qualifier}{sgt:%m/%d %H:%M} 重置"
+
+    for sentence in _SENTENCE_SPLIT.split(text):
+        kw = _RESET_KEYWORD.search(sentence)
+        if not kw:
+            continue
+        tail = sentence[kw.end():]
+        matches = list(_RESET_TIME_TOKEN.finditer(tail))
+        if len(matches) != 1:
+            continue
+        match = matches[0]
+        rel1, day1, rel2, hour, minute, period, zone, day2 = match.groups()
+        h = int(hour)
+        if period:
+            if not 1 <= h <= 12:
+                continue
+            h = h % 12 + 12 * (period.lower() == "pm")
+        elif not minute or h > 23:
+            continue
+        src_tz = _resolve_reset_tz(zone)
+        if src_tz is None:
+            continue
+        context = tail[:match.end()].lower()
+        day_words = set(re.findall(r"\b(?:today|tomorrow)\b", context))
+        if day1:
+            day_words.add(day1.lower())
+        if day2:
+            day_words.add(day2.lower())
+        if len(day_words) > 1:
+            continue
+        if not day_words and _EXPLICIT_DATE_OR_WEEKDAY.search(tail[:match.end()]):
+            continue
+        date = posted.astimezone(src_tz).date()
+        if "tomorrow" in day_words:
+            date += timedelta(days=1)
+        local = datetime(date.year, date.month, date.day, h, int(minute or 0), tzinfo=src_tz)
+        if local.utcoffset() != local.replace(fold=1).utcoffset():
+            continue
+        if local.astimezone(timezone.utc).astimezone(src_tz).replace(tzinfo=None) != local.replace(tzinfo=None):
+            continue
+        sgt = local.astimezone(ZoneInfo("Asia/Singapore"))
+        relation = (rel1 or rel2 or "").lower()
+        qualifier = {"by": "最迟 ", "before": "早于 ", "around": "约 "}.get(relation, "")
+        return f"新加坡时间：{qualifier}{sgt:%m/%d %H:%M} 重置"
+    return ""
 
 
 def _watch_note(post: dict[str, Any]) -> str:
@@ -950,19 +1096,67 @@ def _provider_segments(item: dict[str, Any]) -> list[dict[str, Any]]:
     return segments
 
 
+def _send_notification_request(request: urllib.request.Request) -> tuple[int, str]:
+    resp = urllib.request.urlopen(request, timeout=20)
+    try:
+        raw = resp.read()
+        code = getattr(resp, "status", None)
+        if code is None and hasattr(resp, "getcode"):
+            code = resp.getcode()
+        http_status = int(code) if code is not None else 200
+        excerpt = raw.decode("utf-8", errors="replace")[:500] if isinstance(raw, (bytes, bytearray)) else str(raw)[:500]
+        return http_status, excerpt
+    finally:
+        close = getattr(resp, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+
+
 async def _notify(event: str, title: str, *, summary: str = "", subtitle: str = "",
                   theme: str = "", level: str = "info", tags: list[dict[str, str]] | None = None,
                   segments: list[dict[str, Any]] | None = None,
                   screenshot_paths: list[Path] | None = None, dedup_key: str = "") -> None:
     endpoint = os.getenv("NOTIFY_ENDPOINT", "").strip()
     token = os.getenv("NOTIFY_SOURCE_TOKEN", "").strip()
-    if not endpoint or not token:
-        return
-    images: list[dict[str, str]] = []
+    actual_dedup_key = dedup_key or f"quota:{event}:{int(time.time())}"
     # ⚠️ summary 和 segments 会被飞书卡片**依次**渲染：同一段文字既传 summary 又传一个
     # text segment，卡片里就会出现两遍（2026-09-07 实测的日报重复就是这么来的）。
     # 明细一律走 segments，summary 只留一句概述或留空。
     body_segments: list[dict[str, Any]] = list(segments or [])
+    if not endpoint or not token:
+        log_payload: dict[str, Any] = {
+            "source": "quota-monitor",
+            "event": event,
+            "level": level,
+            "title": title,
+            "subtitle": subtitle,
+            "summary": summary,
+            "segments": body_segments,
+            "images": [{"filename": p.name} for p in (screenshot_paths or [])],
+            "link": {"text": "查看额度历史", "url": PUBLIC_LINK},
+            "dedup_key": actual_dedup_key,
+        }
+        if theme:
+            log_payload["theme"] = theme
+        if tags:
+            log_payload["tags"] = tags
+        _record_notification(
+            event=event,
+            level=level,
+            dedup_key=actual_dedup_key,
+            title=title,
+            subtitle=subtitle,
+            summary=summary,
+            log_payload=log_payload,
+            status="skipped",
+            error="notify_not_configured",
+        )
+        return
+    images: list[dict[str, str]] = []
+    images_meta: list[dict[str, Any]] = []
     for index, path in enumerate(screenshot_paths or []):
         try:
             raw = path.read_bytes()
@@ -979,6 +1173,7 @@ async def _notify(event: str, title: str, *, summary: str = "", subtitle: str = 
                 provider_key = base if (sep and suffix.isdigit()) else stem.split("-")[0]
                 caption = f"{_provider_label(provider_key).get('name', provider_key)} 截图"
             images.append({"ref": ref, "caption": caption, "png_base64": base64.b64encode(raw).decode()})
+            images_meta.append({"ref": ref, "caption": caption, "bytes": len(raw)})
             body_segments.append({"kind": "image", "image_ref": ref})
         except OSError:
             continue
@@ -986,19 +1181,59 @@ async def _notify(event: str, title: str, *, summary: str = "", subtitle: str = 
                "title": title, "subtitle": subtitle, "summary": summary,
                "segments": body_segments, "images": images,
                "link": {"text": "查看额度历史", "url": PUBLIC_LINK},
-               "dedup_key": dedup_key or f"quota:{event}:{int(time.time())}"}
+               "dedup_key": actual_dedup_key}
     if theme:
         payload["theme"] = theme
     if tags:
         payload["tags"] = tags
+    log_payload = {**payload, "images": images_meta}
     body = json.dumps(payload, ensure_ascii=False).encode()
     request = urllib.request.Request(endpoint, data=body, method="POST", headers={
         "Content-Type": "application/json", "X-Notify-Source": "quota-monitor", "X-Notify-Token": token,
     })
+    status = "sent"
+    http_status: int | None = None
+    response_excerpt = ""
+    error_text = ""
     try:
-        await asyncio.to_thread(lambda: urllib.request.urlopen(request, timeout=20).read())
+        http_status, response_excerpt = await asyncio.to_thread(_send_notification_request, request)
+        LOG.info(
+            "notification sent event=%s status=%s dedup_key=%s title=%s",
+            event, http_status, actual_dedup_key, title,
+        )
+    except urllib.error.HTTPError as exc:
+        status = "failed"
+        http_status = int(exc.code)
+        try:
+            err_raw = exc.read()
+            response_excerpt = err_raw.decode("utf-8", errors="replace")[:500]
+        except Exception:
+            response_excerpt = ""
+        error_text = f"HTTPError: {exc.code} {exc.reason}"[:500]
+        LOG.warning(
+            "notification failed event=%s status=%s dedup_key=%s reason=HTTPError",
+            event, http_status, actual_dedup_key,
+        )
     except Exception as exc:
-        LOG.warning("notification failed event=%s reason=%s", event, type(exc).__name__)
+        status = "failed"
+        error_text = f"{type(exc).__name__}: {exc}"[:500]
+        LOG.warning(
+            "notification failed event=%s dedup_key=%s reason=%s",
+            event, actual_dedup_key, type(exc).__name__,
+        )
+    _record_notification(
+        event=event,
+        level=level,
+        dedup_key=actual_dedup_key,
+        title=title,
+        subtitle=subtitle,
+        summary=summary,
+        log_payload=log_payload,
+        status=status,
+        http_status=http_status,
+        response_excerpt=response_excerpt,
+        error=error_text,
+    )
 
 
 async def _force_repaint(page: Any) -> None:
@@ -2130,6 +2365,34 @@ def history(limit: int = 100, include_disabled: bool = False) -> dict[str, Any]:
             continue
         result.setdefault(row["provider"], []).append(_serialize_capture_row(row, include_text=False))
     return {"providers": result, "provider_order": active_ids, "generated_at": _utc_now()}
+
+
+@app.get("/v1/quota/notifications")
+def list_notifications(
+    limit: int = 50,
+    event: str | None = None,
+    status: str | None = None,
+) -> dict[str, Any]:
+    limit = max(1, min(limit, 500))
+    clauses: list[str] = []
+    params: list[Any] = []
+    if event:
+        clauses.append("event = ?")
+        params.append(event.strip())
+    if status:
+        clauses.append("status = ?")
+        params.append(status.strip())
+    where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+    conn = _db()
+    try:
+        rows = conn.execute(
+            f"SELECT * FROM notifications {where}ORDER BY id DESC LIMIT ?",
+            (*params, limit),
+        ).fetchall()
+    finally:
+        conn.close()
+    items = [_serialize_notification_row(row) for row in rows]
+    return {"notifications": items, "count": len(items), "generated_at": _utc_now()}
 
 
 @app.get("/v1/quota/captures/{capture_id}/screenshot")

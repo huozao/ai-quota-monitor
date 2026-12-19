@@ -37,12 +37,17 @@ posts display the original English text as the primary content, followed by the 
 in subtle light grey small text (`<font color='grey'>` in Feishu markdown, `color: var(--muted); font-size: .82rem` in HTML).
 
 
-For explicit reset announcements such as `Reset lands by 8pm PST`,
-`quota_monitor/app.py` adds a Singapore time note to the web card translation
-and Feishu alerts and reports. PT follows Los Angeles daylight saving rules.
-PST and PDT use fixed offsets. The date defaults to the original Pacific posting
-date unless the announcement says tomorrow. Quoted posts use their own date.
-Raw posts and cached translations remain unchanged. See `tests/test_watch_sgt.py`.
+For explicit reset announcements such as `Reset lands by 8pm PST` or
+`Reset landing tomorrow by 4pm PST`, `quota_monitor/app.py` adds a Singapore
+time note to the web card translation and Feishu alerts and reports. Matching
+is scoped to the sentence containing `reset` / `resets` / `resetting`, supports
+`PT` / `PST` / `PDT` / `Pacific (Time)`, `ET` / `EST` / `EDT` / `Eastern (Time)`,
+and `UTC` / `GMT`. `PT` and `ET` follow US daylight saving rules while fixed
+abbreviations use fixed offsets. The date defaults to the original posting date
+in the source timezone unless the announcement says `tomorrow` (posts with
+explicit weekdays/calendar dates or multiple times in the same sentence are
+conservatively skipped). Quoted posts use their own date. Raw posts and cached
+translations remain unchanged. See `tests/test_watch_sgt.py`.
 
 ## Usage limit resets
 
@@ -125,9 +130,20 @@ instance (`9224`, `9225`, ...) can be independently enabled, disabled, or taken 
 
 ## Retention
 
-`QUOTA_RETENTION_DAYS` defaults to 7. After each capture, expired capture rows
-and their screenshots are removed. The retention setting limits history data;
-the browser profile is separate and is not pruned.
+`QUOTA_RETENTION_DAYS` defaults to 7. After each capture, expired capture rows,
+their screenshots, and expired notification logs are removed. The retention
+setting limits history data; the browser profile is separate and is not pruned.
+
+## Notification log
+
+Every outbound notification attempt in `_notify()` is persisted to the
+`notifications` table in SQLite (`sent`, `failed`, or `skipped` when
+`NOTIFY_ENDPOINT` / `NOTIFY_SOURCE_TOKEN` are unset) and emitted as a concise
+structured log line. Stored payloads preserve the rendered card metadata and
+text segments (including Singapore reset time notes) while stripping screenshot
+`png_base64` blobs and never storing tokens or endpoint URLs. Query recent logs
+via `GET /v1/quota/notifications` (optional `limit`, `event`, and `status`
+filters). See `tests/test_notifications.py`.
 
 ## Runtime health and recovery
 

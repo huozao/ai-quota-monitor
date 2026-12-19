@@ -12,7 +12,7 @@ to standalone clones; a private parent workspace is not required for local work.
 - `quota_monitor/browser.py`: Chrome CDP instance lifecycle management (start, stop/offline, profile preparation, tab cleanup).
 - `quota_monitor/translate.py`: watch post Chinese translation via Google Translate with cache and proxy.
 - `quota_monitor/chart.py`: weekly or monthly remaining limit trend chart generation (Pillow) with reset jump detection.
-- `quota_monitor/app.py`: API, 5-hour/weekly/monthly quota parsing and card models, X reset time notes (Singapore), collection lifecycle, unified control endpoints, capture evidence, storage, and retention.
+- `quota_monitor/app.py`: API, 5-hour/weekly/monthly quota parsing and card models, X reset time notes (Singapore), notification delivery log (`notifications` table & `/v1/quota/notifications`), collection lifecycle, unified control endpoints, capture evidence, storage, and retention.
 - `quota_monitor/manage.html`: built-in unified switch management UI (`/manage`, `/v1/quota/manage`).
 - `tests/`: parser, capture, control, retention, watch, and translation regression tests.
 - `docker-compose.yml`, `Dockerfile`, `docker/quota-entrypoint.sh`: generic runtime examples.
