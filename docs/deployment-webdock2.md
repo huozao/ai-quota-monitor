@@ -323,6 +323,17 @@ services:
 
 ## 9. 交接与生产验收
 
+### 2026-12-19 X 重置时间句式修复与飞书通知日志上线
+
+- **问题根因**：`@thsottiaux` 推文 `2134162240869916889`（`2026-12-19 13:41 SGT`）原文为 `"OK fine. Reset landing tomorrow by 4pm PST. Merry GPT-6.3 Astra."`。旧版 `_RESET_CLOCK` 仅允许中间词白名单 `land[s]?`（不含 `landing` / `resetting` 等），且强制时区后紧跟标点或行尾，导致该推文未触发新加坡时间换算；同时 `_notify()` 成功时静默返回且未落库，事后无法复查实际发出的飞书卡片文案。
+- **版本定位**：应用 `main` 提交 `ce3f6ce8dac117439318e8c58e7f9ede190a529a`，发布运行 [50457082074](https://github.com/huozao/ai-quota-monitor/actions/runs/50457082074)。运行版本以容器镜像和 infra 的 `QUOTA_IMAGE` 为准。后续仅改文档的 main 提交也会触发镜像构建，无需因此换版。
+- **部署**：infra PR #125 合入 `fbe1777023247d5667243b5a3660b32b8348c5af`，解密零上下文比对仅 `QUOTA_IMAGE` 变化。WebDock2 快进 `main` 并运行 `scripts/render.sh webdock2` 后，15:03（UTC+8）只重建 `quota-monitor`，镜像摘要 `sha256:09fec10b575ec85044a9049269075a37876e1ef54843c46447aa7a7af6788d1e`。主 `webdock` 容器 ID 仍为 `af23b2387cc8` 未重启。render 提示 `runtime.json` 镜像差异，按宿主机权威规则保留现场。未改动静态页与 nginx 配置。
+- **验收**：本地 104 项测试全部通过。容器 `0a6888e25705` 为 `healthy`，`/healthz` 本机与 `txecs` 隧道（`127.0.0.1:16094`）均返回 HTTP 200，CDP 9224/9225 均为 `true`。首轮自然采集 `14314–14317`（`codex`、`x-thsottiaux`、`x-_mohansolo`、`codex_2`）全部 `healthy`。经 `txecs` 隧道查 `/v1/quota/history?limit=150`，旧记录 `14311` 与新记录 `14315` 中推文 `2134162240869916889` 的 `card.posts[].text_zh` 均已显示 `【新加坡时间：最迟 12/20 08:00 重置】`。本机与 `txecs` 隧道访问 `GET /v1/quota/notifications?limit=5` 均返回 HTTP 200（当前为 `count=0`，待后续自然推送后记录真实投递）。
+- **验证边界**：未主动重发历史推文触发真实飞书消息，也未验证 Authelia 登录后的公网浏览器页面；飞书即时提醒与日报的日志持久化、剥离 `png_base64` 与凭据脱敏、过期清理和筛选查询由 `tests/test_notifications.py`、`tests/test_watch_sgt.py`、`tests/test_quota_monitor_retention.py` 回归覆盖，待下一次自然推送（如 20:00 SGT 日报或新 X 推文）后再核对 `/v1/quota/notifications` 中的真实记录。
+- **复核方法**：
+  - 本地：`python -m pytest -q tests/test_watch_sgt.py tests/test_notifications.py`
+  - 线上（`webdock2` 或经公网认证后访问 `https://hydwang.xyz/console/quota/api/notifications`）：`curl -sS "http://127.0.0.1:18002/v1/quota/notifications?limit=20"`，可按 `event=quota.x_post` / `quota.daily_report` 与 `status=sent` / `failed` / `skipped` 筛选。
+
 ### 2026-12-12 X 重置预告的新加坡时间
 
 - **版本定位**：应用 PR #1 合入 `8dafd419fda0351269e7bffa207a99b45b3b2348`，发布运行 [48984277450](https://github.com/huozao/ai-quota-monitor/actions/runs/48984277450)。运行版本以容器镜像和 infra 的 `QUOTA_IMAGE` 为准。后续仅改文档的 main 提交也会触发镜像构建，无需因此换版。
