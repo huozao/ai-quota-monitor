@@ -579,6 +579,16 @@ def _post_timestamp(post_id_value: str) -> str:
 
 _SENTENCE_SPLIT = re.compile(r"(?:[.!?](?=\s|$)|[\n;])+")
 _RESET_KEYWORD = re.compile(r"\breset(?:s|ting)?\b", re.I)
+_RESET_CONTINUATION_CUE = re.compile(
+    r"\b(?:land(?:s|ing)?|drop(?:s|ping)?|roll(?:s|ing)?\s+out|go(?:es|ing)?\s+live|"
+    r"live|ready|available|hit(?:s|ting)?|arriv(?:e|es|ing)|eta)\b",
+    re.I,
+)
+_NON_RESET_EVENT_CUE = re.compile(
+    r"\b(?:meeting|livestream|live\s*stream|stream|podcast|webinar|demo|keynote|ama|talk|call|office\s+hours)\b",
+    re.I,
+)
+_BARE_TIME_FILLERS = {"", "it", "this", "should be", "will be", "targeting", "aiming for", "expected"}
 _EXPLICIT_DATE_OR_WEEKDAY = re.compile(
     r"\b(?:mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:r(?:s(?:day)?)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|"
     r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|"
@@ -615,6 +625,68 @@ def _resolve_reset_tz(zone: str) -> tzinfo | None:
     return None
 
 
+def _format_reset_match(
+    posted: datetime,
+    match: re.Match[str],
+    context_prefix: str,
+    fallback_context: str = "",
+) -> str:
+    rel1, day1, rel2, hour, minute, period, zone, day2 = match.groups()
+    h = int(hour)
+    if period:
+        if not 1 <= h <= 12:
+            return ""
+        h = h % 12 + 12 * (period.lower() == "pm")
+    elif not minute or h > 23:
+        return ""
+    src_tz = _resolve_reset_tz(zone)
+    if src_tz is None:
+        return ""
+    day_words = set(re.findall(r"\b(?:today|tomorrow)\b", context_prefix.lower()))
+    if day1:
+        day_words.add(day1.lower())
+    if day2:
+        day_words.add(day2.lower())
+    if len(day_words) > 1:
+        return ""
+    if not day_words:
+        if _EXPLICIT_DATE_OR_WEEKDAY.search(context_prefix):
+            return ""
+        if fallback_context:
+            fallback_days = set(re.findall(r"\b(?:today|tomorrow)\b", fallback_context.lower()))
+            if len(fallback_days) > 1:
+                return ""
+            if fallback_days:
+                day_words = fallback_days
+            elif _EXPLICIT_DATE_OR_WEEKDAY.search(fallback_context):
+                return ""
+    date = posted.astimezone(src_tz).date()
+    if "tomorrow" in day_words:
+        date += timedelta(days=1)
+    local = datetime(date.year, date.month, date.day, h, int(minute or 0), tzinfo=src_tz)
+    if local.utcoffset() != local.replace(fold=1).utcoffset():
+        return ""
+    if local.astimezone(timezone.utc).astimezone(src_tz).replace(tzinfo=None) != local.replace(tzinfo=None):
+        return ""
+    sgt = local.astimezone(ZoneInfo("Asia/Singapore"))
+    relation = (rel1 or rel2 or "").lower()
+    qualifier = {"by": "最迟 ", "before": "早于 ", "around": "约 "}.get(relation, "")
+    return f"新加坡时间：{qualifier}{sgt:%m/%d %H:%M} 重置"
+
+
+def _is_reset_continuation_sentence(sentence: str, match: re.Match[str]) -> bool:
+    if _NON_RESET_EVENT_CUE.search(sentence):
+        return False
+    if _RESET_CONTINUATION_CUE.search(sentence):
+        return True
+    remainder = re.sub(
+        r"[^a-z0-9]+",
+        " ",
+        (sentence[:match.start()] + " " + sentence[match.end():]).lower(),
+    ).strip()
+    return remainder in _BARE_TIME_FILLERS
+
+
 def _reset_note(post: dict[str, Any]) -> str:
     """只按原帖发布日在源时区的日期换算明确的重置时刻，不用采集日期。"""
     text = str(post.get("text") or "")
@@ -628,7 +700,10 @@ def _reset_note(post: dict[str, Any]) -> str:
     if posted.tzinfo is None:
         return ""
 
-    for sentence in _SENTENCE_SPLIT.split(text):
+    sentences = [s.strip() for s in _SENTENCE_SPLIT.split(text) if s.strip()]
+
+    # 第一阶段：优先同句匹配（reset 与唯一明确时刻在同一句内）
+    for sentence in sentences:
         kw = _RESET_KEYWORD.search(sentence)
         if not kw:
             continue
@@ -636,41 +711,28 @@ def _reset_note(post: dict[str, Any]) -> str:
         matches = list(_RESET_TIME_TOKEN.finditer(tail))
         if len(matches) != 1:
             continue
-        match = matches[0]
-        rel1, day1, rel2, hour, minute, period, zone, day2 = match.groups()
-        h = int(hour)
-        if period:
-            if not 1 <= h <= 12:
-                continue
-            h = h % 12 + 12 * (period.lower() == "pm")
-        elif not minute or h > 23:
-            continue
-        src_tz = _resolve_reset_tz(zone)
-        if src_tz is None:
-            continue
-        context = tail[:match.end()].lower()
-        day_words = set(re.findall(r"\b(?:today|tomorrow)\b", context))
-        if day1:
-            day_words.add(day1.lower())
-        if day2:
-            day_words.add(day2.lower())
-        if len(day_words) > 1:
-            continue
-        if not day_words and _EXPLICIT_DATE_OR_WEEKDAY.search(tail[:match.end()]):
-            continue
-        date = posted.astimezone(src_tz).date()
-        if "tomorrow" in day_words:
-            date += timedelta(days=1)
-        local = datetime(date.year, date.month, date.day, h, int(minute or 0), tzinfo=src_tz)
-        if local.utcoffset() != local.replace(fold=1).utcoffset():
-            continue
-        if local.astimezone(timezone.utc).astimezone(src_tz).replace(tzinfo=None) != local.replace(tzinfo=None):
-            continue
-        sgt = local.astimezone(ZoneInfo("Asia/Singapore"))
-        relation = (rel1 or rel2 or "").lower()
-        qualifier = {"by": "最迟 ", "before": "早于 ", "around": "约 "}.get(relation, "")
-        return f"新加坡时间：{qualifier}{sgt:%m/%d %H:%M} 重置"
-    return ""
+        if note := _format_reset_match(posted, matches[0], tail[:matches[0].end()]):
+            return note
+
+    # 第二阶段：受控跨句回退（reset 在前，邻近后续句唯一给出落地时刻，可向前一句继承 today/tomorrow）
+    reset_indices = [idx for idx, sentence in enumerate(sentences) if _RESET_KEYWORD.search(sentence)]
+    if not reset_indices:
+        return ""
+    last_reset_idx = reset_indices[-1]
+    subsequent_matches: list[tuple[int, str, re.Match[str]]] = []
+    for idx in range(last_reset_idx + 1, len(sentences)):
+        sentence = sentences[idx]
+        for match in _RESET_TIME_TOKEN.finditer(sentence):
+            subsequent_matches.append((idx, sentence, match))
+    if len(subsequent_matches) != 1:
+        return ""
+    idx, sentence, match = subsequent_matches[0]
+    if idx - last_reset_idx > 2:
+        return ""
+    if not _is_reset_continuation_sentence(sentence, match):
+        return ""
+    fallback_context = sentences[idx - 1] if idx - 1 >= last_reset_idx else ""
+    return _format_reset_match(posted, match, sentence[:match.end()], fallback_context=fallback_context)
 
 
 def _watch_note(post: dict[str, Any]) -> str:

@@ -22,6 +22,14 @@ from quota_monitor.app import _reset_note, build_quota_card
     ("Reset tomorrow at 8pm EST.", "12-11", "12/13 09:00"),
     ("Reset on Friday at 4pm PST.", "12-11", ""),
     ("Reset between 2pm PST and 4pm PST.", "12-11", ""),
+    ("Reset coming tomorrow! Lands by 4pm PST.", "12-11", "最迟 12/13 08:00"),
+    ("Resetting limits tomorrow. By 4pm PST.", "12-11", "最迟 12/13 08:00"),
+    ("Plus reset done today. Tomorrow there is another one. Lands by 4pm PST.", "12-11", "最迟 12/13 08:00"),
+    ("Plus reset done. On Friday there is another one. Lands by 4pm PST.", "12-11", ""),
+    ("Reset landed. Meeting at 8pm PST.", "12-11", ""),
+    ("Reset landed. Also our livestream starts at 5pm PST.", "12-11", ""),
+    ("Plus reset got stuck. Landed at 4pm PST.", "12-11", ""),
+    ("Resetting in two waves. Wave 1 lands by 2pm PST. Wave 2 lands by 4pm PST.", "12-11", ""),
 ])
 def test_reset_clock(text, date, expected):
     note = _reset_note({"text": text, "posted_at": f"2026-{date}T19:11:00Z"})
@@ -37,6 +45,21 @@ def test_real_thsottiaux_reset_landing_tomorrow_by_4pm_pst():
         "text": "OK fine. Reset landing tomorrow by 4pm PST. Merry GPT-6.3 Astra.",
     }
     assert _reset_note(post) == "新加坡时间：最迟 12/20 08:00 重置"
+
+
+def test_real_thsottiaux_cross_sentence_tomorrow_lands_by_4pm_pst():
+    # 2026-12-27 09:21:52 SGT == 2026-12-27 01:21:52 UTC == 2026-12-26 17:21:52 PST
+    # Sentence 1 mentions reset; sentence 2 says Tomorrow; sentence 3 says Lands by 4pm PST.
+    # Tomorrow in PST is 2026-12-27 16:00 PST == 2026-12-28 08:00 SGT.
+    post = {
+        "url": "https://x.com/thsottiaux/status/2136995950824673692",
+        "posted_at": "2026-12-27T01:21:52.000Z",
+        "text": "Plus reset got a bit stuck, but done now. Tomorrow there is another one to celebrate the holidays. Lands by 4pm PST.",
+        "text_zh": "再加上重置有点卡住，但现在已经完成了。明天还有一场庆祝节日的活动。太平洋标准时间下午 4 点着陆。",
+    }
+    assert _reset_note(post) == "新加坡时间：最迟 12/28 08:00 重置"
+    card = build_quota_card({"provider": "x-thsottiaux", "fields": {"posts": [post]}})
+    assert card["posts"][0]["text_zh"].endswith("【新加坡时间：最迟 12/28 08:00 重置】")
 
 
 def test_quoted_reset_keeps_original_date_and_translation():

@@ -37,15 +37,20 @@ posts display the original English text as the primary content, followed by the 
 in subtle light grey small text (`<font color='grey'>` in Feishu markdown, `color: var(--muted); font-size: .82rem` in HTML).
 
 
-For explicit reset announcements such as `Reset lands by 8pm PST` or
-`Reset landing tomorrow by 4pm PST`, `quota_monitor/app.py` adds a Singapore
-time note to the web card translation and Feishu alerts and reports. Matching
-is scoped to the sentence containing `reset` / `resets` / `resetting`, supports
-`PT` / `PST` / `PDT` / `Pacific (Time)`, `ET` / `EST` / `EDT` / `Eastern (Time)`,
-and `UTC` / `GMT`. `PT` and `ET` follow US daylight saving rules while fixed
-abbreviations use fixed offsets. The date defaults to the original posting date
-in the source timezone unless the announcement says `tomorrow` (posts with
-explicit weekdays/calendar dates or multiple times in the same sentence are
+For explicit reset announcements such as `Reset lands by 8pm PST`,
+`Reset landing tomorrow by 4pm PST`, or cross-sentence follow-ups like
+`Plus reset ... Tomorrow there is another one ... Lands by 4pm PST`,
+`quota_monitor/app.py` adds a Singapore time note to the web card translation
+and Feishu alerts and reports. Same-sentence matching (`reset` / `resets` /
+`resetting` followed by a single explicit time) takes precedence; if unmatched,
+a guarded cross-sentence fallback matches a single nearby continuation time
+sentence (e.g. `Lands by 4pm PST` / `By 4pm PST`) and inherits `today` /
+`tomorrow` from the preceding sentence when needed. Supports `PT` / `PST` /
+`PDT` / `Pacific (Time)`, `ET` / `EST` / `EDT` / `Eastern (Time)`, and `UTC` /
+`GMT`. `PT` and `ET` follow US daylight saving rules while fixed abbreviations
+use fixed offsets. The date defaults to the original posting date in the source
+timezone unless the announcement says `tomorrow` (posts with explicit
+weekdays/calendar dates, non-reset events, or multiple reset times are
 conservatively skipped). Quoted posts use their own date. Raw posts and cached
 translations remain unchanged. See `tests/test_watch_sgt.py`.
 
