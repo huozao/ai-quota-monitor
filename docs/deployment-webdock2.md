@@ -323,6 +323,15 @@ services:
 
 ## 9. 交接与生产验收
 
+### 2026-12-27 X 跨句重置预告的新加坡时间修复上线
+
+- **问题根因**：`@thsottiaux` 推文 `2136995950824673692`（`2026-12-27 09:21 SGT` / `2026-12-26 17:21 PST`）原文为 `"Plus reset got a bit stuck, but done now. Tomorrow there is another one to celebrate the holidays. Lands by 4pm PST."`，将 `reset`、相对日期 `Tomorrow` 与明确时刻 `by 4pm PST` 拆写在 3 个不同句子中。旧版 `_reset_note()` 要求三要素必须在同一句内，导致该推文在飞书即时提醒（日志 `id=26`）、13:15 日报（日志 `id=27`）和看板卡片中均未生成新加坡时间换算。
+- **解析演进**：`_reset_note()` 改为两阶段匹配——优先保持同句匹配；未命中时，在 `reset` 之后的邻近后续句（最多跨 2 句且仅存在唯一时刻）命中重置落地语境（如 `Lands by ...` / `By ...`，并排除 `meeting`、`livestream` 等非重置事件词）时触发跨句换算，且当本句未写 `today`/`tomorrow` 时向前一句继承相对日期（遇到明确星期/日期仍保守跳过）。
+- **版本定位**：应用 `main` 提交 `13ce84b0cd6ba8eaec5552ef1693eed6d4701050`，发布运行 [52071168663](https://github.com/huozao/ai-quota-monitor/actions/runs/52071168663)。运行版本以容器镜像和 infra 的 `QUOTA_IMAGE` 为准。后续仅改文档的 main 提交无需换版。
+- **部署**：infra PR #128 合入 `5f124664e86d68d6ab22b81b24f2f465c08ee98c`，解密零上下文比对仅 `QUOTA_IMAGE` 变化。WebDock2 快进 `main` 并运行 `scripts/render.sh webdock2` 后，14:55（UTC+8）只重建 `quota-monitor`（容器 `aa3b838b1703`，镜像摘要 `sha256:ffb4c03d0251667709bb9139f6b2dea393a65a8c03048f194d968b3849cd59cc`）。主 `webdock` 容器 ID 仍为 `388b3a21247c` 未重启。render 提示 `runtime.json` 镜像差异，按宿主机权威规则保留现场。未改动静态页与 nginx 配置。
+- **验收**：本地 113 项测试全部通过。容器 `aa3b838b1703` 为 `healthy`，`/healthz` 本机与 `txecs` 隧道（`127.0.0.1:16094`）均返回 HTTP 200，CDP 9224/9225 均为 `true`。首轮自然采集 `15961–15964`（`codex`、`x-thsottiaux`、`x-_mohansolo`、`codex_2`）全部 `healthy`。经 `txecs` 隧道核对 `/v1/quota/latest`，旧记录 `15958` 与新记录 `15962` 中推文 `2136995950824673692` 的 `card.posts[].text_zh` 均已显示 `【新加坡时间：最迟 12/28 08:00 重置】`，历史推文 `2136595292728484104` 仍正确显示 `【新加坡时间：最迟 12/27 08:00 重置】`。
+- **验证边界**：未主动重发历史推文触发真实飞书消息，也未验证 Authelia 登录后的公网浏览器渲染；飞书即时提醒与日报的新加坡时间附加由 `_watch_note` 统一复用并经本地回归测试覆盖，待 20:00 SGT 日报或后续新推文自然推送后可在 `/v1/quota/notifications` 核对真实送达记录。
+
 ### 2026-12-19 X 重置时间句式修复与飞书通知日志上线
 
 - **问题根因**：`@thsottiaux` 推文 `2134162240869916889`（`2026-12-19 13:41 SGT`）原文为 `"OK fine. Reset landing tomorrow by 4pm PST. Merry GPT-6.3 Astra."`。旧版 `_RESET_CLOCK` 仅允许中间词白名单 `land[s]?`（不含 `landing` / `resetting` 等），且强制时区后紧跟标点或行尾，导致该推文未触发新加坡时间换算；同时 `_notify()` 成功时静默返回且未落库，事后无法复查实际发出的飞书卡片文案。
