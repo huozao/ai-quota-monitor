@@ -16,7 +16,7 @@
 │  Docker 容器: quota-monitor (ghcr.io/huozao/ai-quota-monitor) │
 │   ├── DISPLAY=:101 (Xvfb 1366x768, x11vnc :5902, noVNC :6082) │
 │   ├── Chrome #1 (port 9224): 主账号 codex (ishell168) + claude│
-│   ├── Chrome #2 (port 9225): 辅账号 codex_2 + gemini (www.nada.cn)│
+│   ├── Chrome #2 (port 9225): 辅账号 codex_2 + agy + gemini (www.nada.cn)│
 │   ├── FastAPI 服务 (port 8001 -> 宿主机 18002)                │
 │   └── SQLite & 截图持久化卷                                   │
 └───────────────────────────────────────────────────────────────┘
@@ -322,6 +322,16 @@ services:
 ---
 
 ## 9. 交接与生产验收
+
+### 2027-01-02 Antigravity Web 真实额度监控与按账号聚合多色趋势卡片上线
+
+- **需求与实现**：实测确认个人 Google AI Pro 下 `gemini.google.com/usage`（消费级网页/App 聊天）与 Antigravity（CLI `agy` / App / IDE / Web）为两套独立额度池。在保留 `Gemini (www.nada.cn)` 的同时，在 Chrome #2（端口 `9225`）接入 Antigravity Web 直达页 `https://antigravity.google.com/remote?settingsOpen=true&settingsScreen=Usage`（`kind: "agy"`），同步解析 `Gemini Models`（5h/周）与 `Claude and GPT models`（5h/周）两组真实额度，并在截屏前轻微滚动弹窗使两组模型同屏入镜。
+  - **按账号聚合与多色趋势图**：`QUOTA_ACCOUNTS` 新增 `"group"` 字段；`/v1/quota/latest` 与 `/v1/quota/history` 新增 `account_groups` 元数据；新增 `GET /v1/quota/groups/{group_id}/trend.png` 多序列深色趋势图接口（蓝 `Codex`、青绿 `AGY · Gemini`、琥珀橙 `AGY · Claude/GPT`、紫 `Gemini 网页`），飞书日报也按账号组出综合趋势图。
+  - **看板前端升级**：`infra` `roles/server/tencent/files/console-quota.html` 升级支持 `accountGroupCard`，将 6 路采集收敛为 4 张横向并排卡片（`ishell168`、`www.nada.cn`、`@thsottiaux`、`Varun Mohan`），卡片内彩色圆点与综合趋势图线条严格同色，底部支持 `📈 综合趋势` 与 `🖥️ Codex` / `🖥️ AGY` / `🖥️ Gemini` 截图一键切换。
+- **版本定位**：应用 `main` 提交 `8a33fdce697456981b962a416f5c8502dfabeb9d`，发布运行 [53247840524](https://github.com/huozao/ai-quota-monitor/actions/runs/53247840524)。生产运行版本以容器镜像和 infra 的 `QUOTA_IMAGE` 为准，后续仅改文档的 main 提交无需换版。
+- **部署**：infra PR #137 合入 `2d2edfb`（包含 `console-quota.html` 与 `secrets/webdock2.enc.env` 的 `QUOTA_IMAGE` 和带 `group` 的 `QUOTA_ACCOUNTS`）。WebDock2 快进并运行 `scripts/render.sh webdock2` 后仅重建 `quota-monitor`（容器 `34230b84cac3`，镜像摘要 `sha256:5b526568cda2e70972ffb54d3dc5355197a95ecbfa8f58e3d8adaae9482410c4`，主 `webdock` 容器 `2d2854357214` 未重启）；`txecs` 快进并运行 `roles/server/tencent/apply.sh`，`/usr/local/share/site-entry/console-quota.html` SHA256 `e51aee5181d76d6c4e7f1af7d76f1a00b670499c9d9abf3f5494ea2d54bb13e4` 与仓库正本一致，权限 `root:www-data 0640`，`nginx -t` 通过。
+- **验收**：本地 125 项测试全部通过。容器 `34230b84cac3` 为 `healthy`（内存 `743.3 MiB`，宿主机可用内存 `4.1 GiB`），`/healthz` 本机与 `txecs` 隧道均返回 HTTP 200。首轮串行自然采集 `17294–17299`（`codex`、`x-thsottiaux`、`x-_mohansolo`、`codex_2`、`agy`、`gemini`）全部 `healthy`，采集后 9224（3 页）与 9225（3 页）全部休眠无孤儿页。经 `txecs` 隧道核对：`agy` 记录 `17298` 准确解析 `Gemini Models`（5h `59%`、周 `89%`）、`Claude and GPT models`（5h `100%`、周 `50%`）及 `Google AI Pro`，置信度 `100%`；`www.nada.cn` 四色综合趋势图（`53,006 B`）与同屏双组 Antigravity 截图（`101,787 B`）均返回 HTTP 200（`image/png`）且视觉核验通过。
+- **验证边界**：未主动触发真实飞书消息，也未验证 Authelia 登录后的公网浏览器实时渲染；待下一档定时日报或公网刷新看板后可进一步核对。
 
 ### 2027-01-02 Gemini / Antigravity 额度监控上线与冷启动防 OOM 优化
 
