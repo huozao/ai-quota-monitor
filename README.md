@@ -1,6 +1,6 @@
 # AI Quota Monitor
 
-Self-hosted Codex and Claude subscription-quota monitor. It reads the already
+Self-hosted Codex, Claude, and Gemini subscription-quota monitor. It reads the already
 authenticated browser pages through a local CDP connection, stores raw page
 text plus screenshots as evidence, and exposes a small FastAPI read API.
 
@@ -94,6 +94,21 @@ The monitor tracks quota progression over a 7-day rolling window:
   2. `🖥️ 点击展开页面现场截图 (N 张)`
   This keeps message cards compact while allowing one-click expansion and native high-resolution image preview.
 - **Consistent Ordering**: Accounts are strictly ordered as Codex primary (`codex`) → Codex secondary (`codex_2`) → Claude (`claude`) → X watch (`x-thsottiaux`) across report text, trend charts, screenshots, and web console tabs.
+
+## Gemini / Antigravity quota monitoring
+
+The collector also supports Google Gemini (`https://gemini.google.com/usage`, shared with
+Antigravity Gemini plans) in both Chinese and English UI layouts:
+
+- Configure via `QUOTA_GEMINI_ACCOUNTS="gemini:9225:bob@example.com"` (or include
+  `{"id": "gemini", "kind": "gemini", "port": 9225, "name": "Gemini (bob)"}` in `QUOTA_ACCOUNTS`).
+  It can share an existing Chrome CDP port/profile (such as `9225`) with a Codex account under
+  the same Google identity, using isolated tabs and sleep anchors (`about:blank#quota-target=gemini`).
+- Parses short-term usage (`当前用量` / `Current usage`) and weekly limits (`每周限额` / `Weekly limit`),
+  normalizing Chinese (`5:17`, `1月7日15:17`) and English (`5:17 AM`, `Jan 7 at 3:17 PM`) reset
+  timestamps against the container timezone.
+- Reuses `build_quota_card`, weekly trend charts (`/providers/{provider}/trend.png`), Feishu
+  daily reports, and weekly reset alerts automatically.
 
 ## Multi-account support
 

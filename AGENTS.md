@@ -1,6 +1,6 @@
 # AI Quota Monitor
 
-Public, self-hosted quota collector for already authenticated Codex and Claude
+Public, self-hosted quota collector for already authenticated Codex, Claude, and Gemini
 pages, with local evidence storage and a FastAPI read API. This file also applies
 to standalone clones; a private parent workspace is not required for local work.
 

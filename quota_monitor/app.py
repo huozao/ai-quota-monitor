@@ -38,6 +38,7 @@ from .core import (
     codex_reset_sections,
     event_key,
     countdown_label,
+    gemini_reset_sections,
     get_meta,
     limit_reset_candidate,
     load_control_state,
@@ -333,10 +334,14 @@ def _parse(provider: str, text: str) -> tuple[dict[str, Any], float, str]:
     )):
         return {}, 0.0, "blocked"
     # 登录态检测需避免将已处于设置/额度页面内部的历史会话标题（如「登录失败排查」）误判为未登录
-    is_usage_view = any(x in lowered for x in ("your usage", "plan limits", "usage limits", "log out", "sign out"))
+    is_usage_view = any(x in lowered for x in (
+        "your usage", "plan limits", "usage limits", "current usage",
+        "log out", "sign out", "用量限额", "当前用量", "每周限额",
+    ))
     if not is_usage_view and any(x in lowered for x in (
         "log in to ", "sign in to ", "log in with ", "sign in with ", "please log in", "please sign in",
-        "sign up or log in", "enter your email", "welcome back", "请登录", "请先登录", "登录以继续", "立即登录",
+        "sign up or log in", "enter your email", "welcome back", "choose an account",
+        "请登录", "请先登录", "登录以继续", "登录以使用", "立即登录", "选择账号",
     )):
         return {}, 0.0, "auth_required"
     if any(x in lowered for x in (
@@ -344,6 +349,84 @@ def _parse(provider: str, text: str) -> tuple[dict[str, Any], float, str]:
         "loading usage settings", "loading settings",
     )):
         return {}, 0.0, "loading"
+    if provider_kind(provider) == "gemini":
+        fields: dict[str, Any] = {}
+        used_pat = r"(?:(?:used|已使用|已用)\s*[:：]?\s*([\d,.]+\s*%)|([\d,.]+\s*%)\s*(?:used|已使用|已用))"
+        remaining_pat = r"(?:(?:remaining|left|剩余)\s*[:：]?\s*([\d,.]+\s*%)|([\d,.]+\s*%)\s*(?:remaining|left|剩余))"
+
+        sections = gemini_reset_sections(text)
+        session_block = sections.get("blocks", {}).get("session", "")
+        weekly_block = sections.get("blocks", {}).get("weekly", "")
+
+        if session_block:
+            s_used_m = re.search(used_pat, session_block, flags=re.I)
+            s_rem_m = re.search(remaining_pat, session_block, flags=re.I)
+            if s_used_m:
+                used_str = (s_used_m.group(1) or s_used_m.group(2)).strip()
+                fields["used"] = used_str
+                try:
+                    val = float(used_str.replace(",", "").rstrip("%").strip())
+                    fields["remaining"] = f"{100.0 - val:g}%"
+                except ValueError:
+                    pass
+                fields["unit"] = "%"
+                fields["window"] = "当前用量"
+            elif s_rem_m:
+                rem_str = (s_rem_m.group(1) or s_rem_m.group(2)).strip()
+                fields["remaining"] = rem_str
+                try:
+                    val = float(rem_str.replace(",", "").rstrip("%").strip())
+                    fields["used"] = f"{100.0 - val:g}%"
+                except ValueError:
+                    pass
+                fields["unit"] = "%"
+                fields["window"] = "当前用量"
+
+        if weekly_block:
+            w_used_m = re.search(used_pat, weekly_block, flags=re.I)
+            w_rem_m = re.search(remaining_pat, weekly_block, flags=re.I)
+            if w_used_m:
+                w_used_str = (w_used_m.group(1) or w_used_m.group(2)).strip()
+                fields["weekly_used_percent"] = w_used_str
+                try:
+                    val = float(w_used_str.replace(",", "").rstrip("%").strip())
+                    fields["weekly_remaining"] = f"{100.0 - val:g}%"
+                except ValueError:
+                    pass
+            elif w_rem_m:
+                w_rem_str = (w_rem_m.group(1) or w_rem_m.group(2)).strip()
+                fields["weekly_remaining"] = w_rem_str
+                try:
+                    val = float(w_rem_str.replace(",", "").rstrip("%").strip())
+                    fields["weekly_used_percent"] = f"{100.0 - val:g}%"
+                except ValueError:
+                    pass
+
+        if sections.get("session_reset"):
+            fields["reset_at"] = sections["session_reset"]
+        if sections.get("weekly_reset"):
+            fields["weekly_reset_at"] = sections["weekly_reset"]
+
+        for raw_line in text.splitlines()[:12]:
+            stripped_line = raw_line.strip().upper()
+            if stripped_line in ("PRO", "ULTRA", "AI PRO", "AI ULTRA", "PLUS"):
+                fields["plan"] = stripped_line
+                break
+
+        has_quota = bool(fields.get("remaining") or fields.get("weekly_remaining"))
+        if not has_quota:
+            stripped_text = text.strip()
+            if (
+                len(stripped_text) < 30
+                or any(x in lowered for x in ("loading", "正在加载", "加载中"))
+                or (
+                    any(x in lowered for x in ("用量限额", "usage limits"))
+                    and "%" not in stripped_text
+                )
+            ):
+                return fields, 0.2, "loading"
+            return fields, 0.3 if fields else 0.0, "partial" if fields else "schema_changed"
+        return fields, min(1.0, 0.55 + 0.1 * len(fields)), "healthy"
     if provider_kind(provider) == "codex":
         fields: dict[str, Any] = {}
         # 重置时间按小节边界取。页面在某个窗口还没用满时不渲染该窗口的 Resets 行，
@@ -817,6 +900,7 @@ async def _parse_posts(
 PROVIDER_LABELS = {
     "codex": {"name": "Codex", "icon": "֎", "color": "blue", "tag_color": "blue"},
     "claude": {"name": "Claude", "icon": "✴️", "color": "orange", "tag_color": "orange"},
+    "gemini": {"name": "Gemini", "icon": "✦", "color": "purple", "tag_color": "purple"},
     "agy": {"name": "AGY", "icon": "∩", "color": "wathet", "tag_color": "wathet"},
 }
 STATUS_LABELS = {
@@ -1030,10 +1114,11 @@ def build_quota_card(item: dict[str, Any]) -> dict[str, Any]:
     weekly_reset = _reset_phrase(fields, "weekly_reset_at")
 
     has_monthly_only = fields.get("monthly_remaining") is not None and fields.get("remaining") is None and weekly_remaining is None
+    short_window_label = "当前用量" if kind == "gemini" else "5h"
     metrics = [] if has_monthly_only else [
         {
             "key": "5h",
-            "label": "5h",
+            "label": short_window_label,
             "value": five_remaining if five_remaining is not None else "暂无数据",
             "color": _quota_color(five_left),
             "note": five_note,
@@ -1097,6 +1182,16 @@ def build_quota_card(item: dict[str, Any]) -> dict[str, Any]:
             "color": "grey",
             "feishu_text": f"<font color='grey'>{credits_text}</font>",
             "html": f"<span style='color:var(--muted)'>{credits_text}</span>",
+        })
+
+    if fields.get("plan"):
+        plan_text = f"方案 {fields['plan']}"
+        extra_notes.append({
+            "key": "plan",
+            "text": plan_text,
+            "color": "grey",
+            "feishu_text": f"<font color='grey'>{plan_text}</font>",
+            "html": f"<span style='color:var(--muted)'>{plan_text}</span>",
         })
 
     conf_str = f"{round(float(item['confidence']) * 100)}%" if item.get("confidence") is not None else "—"
@@ -1770,6 +1865,8 @@ def _needs_wake_navigation(current_url: str, target: dict[str, Any]) -> bool:
         return "#settings/usage" not in lowered
     if kind == "codex":
         return "/codex/cloud/settings/" not in lowered
+    if kind == "gemini":
+        return "gemini.google.com/usage" not in lowered
     if kind == "x":
         provider = str(target.get("id") or "")
         handle = str(target.get("account") or _x_handle(provider)).strip().lstrip("@").lower()

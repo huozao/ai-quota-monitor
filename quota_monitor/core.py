@@ -102,12 +102,18 @@ def limit_reset_candidate(current: dict[str, Any], previous: dict[str, Any] | No
 # 「Resets in 5 min」「Resets at 3:59 AM」「will reset after 2:24 AM.」三种前缀都出现过，
 # 引导词不属于时间本身，跟着进字段会让归一化认不出来。
 _RESET_LINE = re.compile(r"resets?\s+(?:in\s+|at\s+|after\s+)?([^\n]{1,80})", re.I)
+_CN_RESET_LINE = re.compile(r"(?:重置时间|将于|将在)\s*[:：]?\s*([^\n]{1,80})")
 _SESSION_IDLE_PATTERNS = ("starts when a message is sent", "starts with your first message")
 # 小节边界。最后一项只当边界用（credits 的重置与额度窗口无关，必须被切在外面）。
 CLAUDE_SECTIONS = (
     ("session", ("current session",)),
     ("weekly", ("weekly limits", "this week")),
     ("", ("limit resets", "usage credits")),
+)
+GEMINI_SECTIONS = (
+    ("session", ("当前用量", "current usage", "current session")),
+    ("weekly", ("每周限额", "每周用量", "weekly limit", "weekly limits")),
+    ("", ("使用 ai ultra", "get 5x more usage", "upgrade to ai", "升级")),
 )
 _CODEX_USAGE_LABELS = {
     "5-hour limit": "five_hour",
@@ -211,50 +217,187 @@ def codex_reset_sections(text: str) -> dict[str, Any]:
     }
 
 
+def _extract_reset_text(block: str) -> str | None:
+    """从单个额度块中提取英文或中文重置时间文案。"""
+    match = _CN_RESET_LINE.search(block)
+    if match:
+        return match.group(1).strip().rstrip("。.")
+    match = _RESET_LINE.search(block)
+    if match:
+        return match.group(1).strip().rstrip("。.")
+    return None
+
+
+def gemini_reset_sections(text: str) -> dict[str, Any]:
+    """按 Gemini 额度页小节标题（中/英）切分当前用量与每周限额块。"""
+    lowered = text.lower()
+    positions: list[tuple[str, int, int]] = []
+    cursor = 0
+    for key, markers in GEMINI_SECTIONS:
+        best_idx = -1
+        best_len = 0
+        for marker in markers:
+            idx = lowered.find(marker.lower(), cursor)
+            if idx >= 0 and (best_idx < 0 or idx < best_idx):
+                best_idx = idx
+                best_len = len(marker)
+        if best_idx < 0:
+            continue
+        positions.append((key, best_idx, best_len))
+        cursor = best_idx + best_len
+
+    blocks: dict[str, str] = {}
+    ends = [index for _, index, _ in positions[1:]] + [len(text)]
+    for (key, start, _), end in zip(positions, ends):
+        if key:
+            blocks[key] = text[start:end]
+
+    return {
+        "anchored": bool(blocks),
+        "session_reset": _extract_reset_text(blocks["session"]) if "session" in blocks else None,
+        "weekly_reset": _extract_reset_text(blocks["weekly"]) if "weekly" in blocks else None,
+        "blocks": blocks,
+    }
+
+
 _RELATIVE_UNITS = (
-    (re.compile(r"(\d+)\s*d(?:ays?)?\b", re.I), "days"),
-    (re.compile(r"(\d+)\s*h(?:r|rs|our|ours)?\b", re.I), "hours"),
-    (re.compile(r"(\d+)\s*m(?:in|ins|inute|inutes)?\b", re.I), "minutes"),
+    (re.compile(r"(\d+)\s*(?:d(?:ays?)?\b|天)", re.I), "days"),
+    (re.compile(r"(\d+)\s*(?:h(?:r|rs|our|ours)?\b|小时)", re.I), "hours"),
+    (re.compile(r"(\d+)\s*(?:m(?:in|ins|inute|inutes)?\b|分钟)", re.I), "minutes"),
 )
 _WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 _ABSOLUTE_FORMATS = (
     "%b %d, %Y, %I:%M %p",
     "%b %d, %Y %I:%M %p",
+    "%b %d, %Y at %I:%M %p",
     "%b %d, %Y %H:%M",
+    "%b %d, %Y at %H:%M",
     "%B %d, %Y, %I:%M %p",
     "%B %d, %Y %I:%M %p",
+    "%B %d, %Y at %I:%M %p",
+    "%B %d, %Y %H:%M",
+    "%B %d, %Y at %H:%M",
     "%b %d, %Y",
 )
 _ABSOLUTE_NO_YEAR_FORMATS = (
     "%b %d, %I:%M %p",
     "%b %d %I:%M %p",
+    "%b %d at %I:%M %p",
     "%B %d, %I:%M %p",
     "%B %d %I:%M %p",
+    "%B %d at %I:%M %p",
     "%b %d, %H:%M",
     "%b %d %H:%M",
+    "%b %d at %H:%M",
+    "%B %d, %H:%M",
+    "%B %d %H:%M",
+    "%B %d at %H:%M",
 )
 
 
+def _apply_cn_meridiem(hour: int, period: str | None) -> int:
+    if not period:
+        return hour
+    if period in ("下午", "晚上") and hour < 12:
+        return hour + 12
+    if period == "中午" and 1 <= hour <= 11:
+        return hour + 12
+    if period in ("凌晨", "上午", "早上") and hour == 12:
+        return 0
+    return hour
+
+
 def _parse_clock(value: str) -> tuple[int, int] | None:
-    match = re.match(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", value.strip(), flags=re.I)
+    match = re.match(
+        r"(?:(凌晨|上午|早上|中午|下午|晚上)\s*)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?",
+        value.strip(),
+        flags=re.I,
+    )
     if not match:
         return None
-    hour, minute = int(match.group(1)), int(match.group(2) or 0)
-    meridiem = (match.group(3) or "").lower()
+    cn_period, raw_hour, raw_minute, raw_meridiem = match.groups()
+    hour, minute = int(raw_hour), int(raw_minute or 0)
+    meridiem = (raw_meridiem or "").lower()
     if meridiem == "pm" and hour < 12:
         hour += 12
-    if meridiem == "am" and hour == 12:
+    elif meridiem == "am" and hour == 12:
         hour = 0
+    else:
+        hour = _apply_cn_meridiem(hour, cn_period)
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
         return None
     return hour, minute
 
 
 def _parse_clock_exact(value: str) -> tuple[int, int] | None:
-    """整串就是一个时钟时间时才返回；"Oct 1" 这类必须落空，否则会被当成 1 点。"""
-    if not re.fullmatch(r"\d{1,2}(?::\d{2})?\s*(?:am|pm)", value.strip(), flags=re.I):
+    """整串就是一个时钟时间时才返回；"Oct 1" 这类必须落空，否则会被当成 1 点。
+
+    支持：
+    - 英文 12 小时制（如 "3:59 AM"、"5 PM"）
+    - 24 小时带冒号时刻（如 "5:17"、"15:17"，Gemini 中文页面使用此格式）
+    - 中文时段 + 时刻（如 "上午5:17"、"下午3:17"）
+    """
+    text = value.strip()
+    if re.fullmatch(r"\d{1,2}(?::\d{2})?\s*(?:am|pm)", text, flags=re.I):
+        return _parse_clock(text)
+    if re.fullmatch(r"(?:(?:凌晨|上午|早上|中午|下午|晚上)\s*)?\d{1,2}:\d{2}", text):
+        return _parse_clock(text)
+    return None
+
+
+def _parse_cn_datetime(cleaned: str, now: datetime) -> datetime | None:
+    """解析中文日期时间（如 "1月7日15:17"、"2027年1月7日 下午3:17"、"明天 5:17"）。"""
+    rel_day = re.fullmatch(
+        r"(今天|今日|明天|明日)\s*(?:(凌晨|上午|早上|中午|下午|晚上)\s*)?(\d{1,2}):(\d{2})",
+        cleaned,
+    )
+    if rel_day:
+        day_word, cn_period, raw_hour, raw_minute = rel_day.groups()
+        hour = _apply_cn_meridiem(int(raw_hour), cn_period)
+        minute = int(raw_minute)
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            return None
+        base = now + (timedelta(days=1) if day_word in ("明天", "明日") else timedelta())
+        return base.replace(hour=hour, minute=minute, second=0, microsecond=0)
+
+    match = re.fullmatch(
+        r"(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]\s*"
+        r"(?:(?:(凌晨|上午|早上|中午|下午|晚上)\s*)?(\d{1,2}):(\d{2})\s*(am|pm)?)?",
+        cleaned,
+        flags=re.I,
+    )
+    if not match:
         return None
-    return _parse_clock(value)
+    raw_year, raw_month, raw_day, cn_period, raw_hour, raw_minute, raw_meridiem = match.groups()
+    month, day = int(raw_month), int(raw_day)
+    if raw_hour is not None:
+        hour, minute = int(raw_hour), int(raw_minute or 0)
+        meridiem = (raw_meridiem or "").lower()
+        if meridiem == "pm" and hour < 12:
+            hour += 12
+        elif meridiem == "am" and hour == 12:
+            hour = 0
+        else:
+            hour = _apply_cn_meridiem(hour, cn_period)
+    else:
+        hour, minute = 0, 0
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+
+    if raw_year:
+        try:
+            return datetime(int(raw_year), month, day, hour, minute, tzinfo=now.tzinfo)
+        except ValueError:
+            return None
+
+    for year in (now.year, now.year + 1):
+        try:
+            candidate = datetime(year, month, day, hour, minute, tzinfo=now.tzinfo)
+        except ValueError:
+            continue
+        if candidate >= now:
+            return candidate
+    return None
 
 
 def normalize_reset(raw: Any, now: datetime) -> datetime | None:
@@ -279,7 +422,10 @@ def normalize_reset(raw: Any, now: datetime) -> datetime | None:
             delta[unit] = int(match.group(1))
     if delta:
         return now + timedelta(**delta)
-    cleaned = value.rstrip(".")
+    cleaned = value.rstrip(".。")
+    cn_parsed = _parse_cn_datetime(cleaned, now)
+    if cn_parsed is not None:
+        return cn_parsed
     for fmt in _ABSOLUTE_FORMATS:
         try:
             return datetime.strptime(cleaned, fmt).replace(tzinfo=now.tzinfo)
@@ -291,7 +437,7 @@ def normalize_reset(raw: Any, now: datetime) -> datetime | None:
             return parsed if parsed >= now else parsed.replace(year=now.year + 1)
         except ValueError:
             continue
-    weekday_match = re.match(r"(mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?\s+(.+)$", cleaned, flags=re.I)
+    weekday_match = re.match(r"(mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?\s+(?:at\s+)?(.+)$", cleaned, flags=re.I)
     if weekday_match:
         prefix = weekday_match.group(1).lower()
         target = next(index for index, name in enumerate(_WEEKDAYS) if name.startswith(prefix))
@@ -586,6 +732,7 @@ def _apply_target_states(
     *,
     include_codex: bool = True,
     include_claude: bool = True,
+    include_gemini: bool = True,
     include_x: bool = True,
     disabled_targets: Iterable[str] | None = None,
     target_overrides: dict[str, bool] | None = None,
@@ -593,7 +740,12 @@ def _apply_target_states(
 ) -> list[dict[str, Any]]:
     disabled_set = {str(x).strip() for x in (disabled_targets or ()) if str(x).strip()}
     overrides = {str(k).strip(): bool(v) for k, v in (target_overrides or {}).items()}
-    kind_defaults = {"codex": include_codex, "claude": include_claude, "x": include_x}
+    kind_defaults = {
+        "codex": include_codex,
+        "claude": include_claude,
+        "gemini": include_gemini,
+        "x": include_x,
+    }
     final: list[dict[str, Any]] = []
     for item in targets:
         acc = dict(item)
@@ -612,32 +764,103 @@ def _apply_target_states(
     return final
 
 def provider_kind(provider: str) -> str:
-    """归一化 provider 标识为基础平台类型 ('codex', 'claude', 或 'x')。"""
+    """归一化 provider 标识为基础平台类型 ('codex', 'claude', 'gemini', 或 'x')。"""
     lowered = str(provider or "").lower().strip()
     if lowered.startswith("x-") or lowered.startswith("x:") or lowered == "x":
         return "x"
-    for base in ("codex", "claude", "agy"):
+    for base in ("codex", "claude", "gemini", "agy"):
         if lowered == base or lowered.startswith(f"{base}_") or lowered.startswith(f"{base}-") or lowered.startswith(f"{base}:"):
             return base
     return lowered
 
 
-def clean_account_label(raw: str) -> str:
-    """从配置提取展示名称，截取用户名或邮箱前缀，格式化为 Codex (<name>)。"""
+def _clean_prefixed_label(raw: str, prefix: str) -> str:
     name = str(raw or "").strip()
     if not name:
-        return "Codex"
-    match = re.search(r"Codex\s*\(([^)]+)\)", name, flags=re.I)
+        return prefix
+    match = re.search(rf"{re.escape(prefix)}\s*\(([^)]+)\)", name, flags=re.I)
     if match:
         inner = match.group(1).strip()
         if "@" in inner:
             inner = inner.split("@")[0].strip()
-        return f"Codex ({inner})"
+        return f"{prefix} ({inner})"
     if "@" in name:
         name = name.split("@")[0].strip()
-    if name.lower() == "codex":
-        return "Codex"
-    return f"Codex ({name})"
+    if name.lower() == prefix.lower():
+        return prefix
+    return f"{prefix} ({name})"
+
+
+def clean_account_label(raw: str) -> str:
+    """从配置提取展示名称，截取用户名或邮箱前缀，格式化为 Codex (<name>)。"""
+    return _clean_prefixed_label(raw, "Codex")
+
+
+def clean_gemini_label(raw: str) -> str:
+    """从配置提取 Gemini 展示名称，格式化为 Gemini (<name>)。"""
+    return _clean_prefixed_label(raw, "Gemini")
+
+
+def parse_gemini_account_entry(entry: Any, default_port: int = 9224, index: int = 0) -> dict[str, Any]:
+    """解析单个 Gemini 账号配置（支持字典或字符串，格式同 QUOTA_CODEX_ACCOUNTS）。"""
+    if isinstance(entry, dict):
+        raw_id = str(entry.get("id") or ("gemini" if index == 0 else f"gemini_{entry.get('port', default_port)}")).strip()
+        account_id = re.sub(r"[^a-zA-Z0-9_-]", "_", raw_id.split("@")[0]).strip("_") or "gemini"
+        port = int(entry.get("port") or entry.get("cdp_port") or default_port)
+        name = clean_gemini_label(entry.get("name") or account_id)
+        url = str(entry.get("url") or "https://gemini.google.com/usage").strip()
+        return {
+            "id": account_id,
+            "kind": "gemini",
+            "name": name,
+            "cdp_port": port,
+            "cdp_url": f"http://127.0.0.1:{port}",
+            "url": url,
+            "icon": "✦",
+            "color": "purple",
+            "tag_color": "purple",
+        }
+
+    text = str(entry or "").strip()
+    if not text:
+        return {}
+    parts = [p.strip() for p in text.split(":") if p.strip()]
+    if len(parts) == 1:
+        clean_user = re.sub(r"[^a-zA-Z0-9_-]", "_", parts[0].split("@")[0].strip()).strip("_")
+        account_id = "gemini" if index == 0 else f"gemini_{clean_user or default_port}"
+        name = clean_gemini_label(parts[0])
+        port = default_port
+    elif len(parts) == 2:
+        if parts[0].isdigit():
+            port = int(parts[0])
+            label_part = parts[1]
+        elif parts[1].isdigit():
+            label_part = parts[0]
+            port = int(parts[1])
+        else:
+            label_part = parts[0]
+            port = default_port
+        clean_user = re.sub(r"[^a-zA-Z0-9_-]", "_", label_part.split("@")[0]).strip("_")
+        account_id = "gemini" if index == 0 else f"gemini_{clean_user or port}"
+        name = clean_gemini_label(label_part)
+    else:
+        raw_id = parts[0]
+        account_id = re.sub(r"[^a-zA-Z0-9_-]", "_", raw_id.split("@")[0]).strip("_") or "gemini"
+        port = int(parts[1]) if parts[1].isdigit() else default_port
+        raw_name = ":".join(parts[2:])
+        name = clean_gemini_label(raw_name)
+
+    return {
+        "id": account_id,
+        "kind": "gemini",
+        "name": name,
+        "cdp_port": port,
+        "cdp_url": f"http://127.0.0.1:{port}",
+        "url": "https://gemini.google.com/usage",
+        "icon": "✦",
+        "color": "purple",
+        "tag_color": "purple",
+    }
 
 
 def parse_codex_account_entry(entry: Any, default_port: int = 9224, index: int = 0) -> dict[str, Any]:
@@ -722,6 +945,23 @@ def _merge_extra_targets(
                 name=str(raw.get("name") or ""),
                 is_custom=True,
             )
+        elif kind == "gemini":
+            acc_id = str(raw.get("id") or "").strip()
+            if not acc_id:
+                continue
+            port = int(raw.get("cdp_port") or raw.get("port") or 9224)
+            item = {
+                "id": acc_id,
+                "kind": "gemini",
+                "name": str(raw.get("name") or clean_gemini_label(acc_id)),
+                "cdp_port": port,
+                "cdp_url": f"http://127.0.0.1:{port}",
+                "url": str(raw.get("url") or "https://gemini.google.com/usage"),
+                "icon": str(raw.get("icon") or "✦"),
+                "color": str(raw.get("color") or "purple"),
+                "tag_color": str(raw.get("tag_color") or "purple"),
+                "is_custom": True,
+            }
         else:
             acc_id = str(raw.get("id") or "").strip()
             if not acc_id:
@@ -752,7 +992,9 @@ def resolve_accounts(
     x_account: str | None = None,
     include_claude: bool = True,
     *,
+    raw_gemini_accounts: str | None = None,
     include_codex: bool = True,
+    include_gemini: bool = True,
     include_x: bool = True,
     disabled_targets: Iterable[str] | None = None,
     target_overrides: dict[str, bool] | None = None,
@@ -776,8 +1018,20 @@ def resolve_accounts(
                         kind = str(item.get("kind") or provider_kind(acc_id))
                         port = int(item.get("port") or item.get("cdp_port") or 9224)
                         name = str(item.get("name") or acc_id)
-                        icon = str(item.get("icon") or ("֎" if kind == "codex" else ("✴️" if kind == "claude" else ("📣" if kind == "x" else "•"))))
-                        color = str(item.get("color") or ("blue" if kind == "codex" else ("orange" if kind == "claude" else ("wathet" if kind == "x" else "grey"))))
+                        icon = str(item.get("icon") or (
+                            "֎" if kind == "codex" else (
+                                "✴️" if kind == "claude" else (
+                                    "✦" if kind == "gemini" else ("📣" if kind == "x" else "•")
+                                )
+                            )
+                        ))
+                        color = str(item.get("color") or (
+                            "blue" if kind == "codex" else (
+                                "orange" if kind == "claude" else (
+                                    "purple" if kind == "gemini" else ("wathet" if kind == "x" else "grey")
+                                )
+                            )
+                        ))
                         tag_color = str(item.get("tag_color") or ("orange" if kind == "x" else color))
                         account_handle = ""
                         if kind == "x":
@@ -785,9 +1039,13 @@ def resolve_accounts(
                                 item.get("account") or item.get("url") or (acc_id[2:] if acc_id.lower().startswith("x-") else "")
                             )
                         url = str(item.get("url") or (
-                            "https://chatgpt.com/codex/cloud/settings/usage" if kind == "codex" else
-                            ("https://claude.ai/settings/usage" if kind == "claude" else
-                             (f"https://x.com/{account_handle}" if kind == "x" and account_handle else ""))
+                            "https://chatgpt.com/codex/cloud/settings/usage" if kind == "codex" else (
+                                "https://claude.ai/settings/usage" if kind == "claude" else (
+                                    "https://gemini.google.com/usage" if kind == "gemini" else (
+                                        f"https://x.com/{account_handle}" if kind == "x" and account_handle else ""
+                                    )
+                                )
+                            )
                         ))
                         row: dict[str, Any] = {
                             "id": acc_id,
@@ -810,6 +1068,7 @@ def resolve_accounts(
                             results,
                             include_codex=include_codex,
                             include_claude=include_claude,
+                            include_gemini=include_gemini,
                             include_x=include_x,
                             disabled_targets=disabled_targets,
                             target_overrides=target_overrides,
@@ -855,6 +1114,29 @@ def resolve_accounts(
 
     results = list(codex_targets)
 
+    gemini_targets: list[dict[str, Any]] = []
+    if raw_gemini_accounts and raw_gemini_accounts.strip():
+        text = raw_gemini_accounts.strip()
+        if text.startswith("[") or text.startswith("{"):
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, dict):
+                    parsed = [parsed]
+                if isinstance(parsed, list):
+                    for i, item in enumerate(parsed):
+                        target = parse_gemini_account_entry(item, 9224 + i, i)
+                        if target:
+                            gemini_targets.append(target)
+            except json.JSONDecodeError:
+                pass
+        if not gemini_targets:
+            entries = [e.strip() for e in text.split(",") if e.strip()]
+            for i, entry in enumerate(entries):
+                target = parse_gemini_account_entry(entry, 9224 + i, i)
+                if target:
+                    gemini_targets.append(target)
+    results.extend(gemini_targets)
+
     results.append({
         "id": "claude",
         "kind": "claude",
@@ -876,6 +1158,7 @@ def resolve_accounts(
         results,
         include_codex=include_codex,
         include_claude=include_claude,
+        include_gemini=include_gemini,
         include_x=include_x,
         disabled_targets=disabled_targets,
         target_overrides=target_overrides,
@@ -929,6 +1212,8 @@ def get_chrome_instances(
                 startup_url = "https://chatgpt.com/codex"
             elif k == "claude":
                 startup_url = "https://claude.ai/"
+            elif k == "gemini":
+                startup_url = str(acc.get("url") or "https://gemini.google.com/usage")
             elif k == "x":
                 startup_url = str(acc.get("url") or "")
             else:
