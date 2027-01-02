@@ -1919,9 +1919,20 @@ async def _run() -> None:
                                 url = target["url"]
                                 matching = [p for p in pages if _page_matches(p, target)]
                                 if not matching:
-                                    page = await context.new_page()
+                                    reusable_blank = next(
+                                        (
+                                            p for p in pages
+                                            if p not in claimed_pages
+                                            and str(getattr(p, "url", "")).strip().lower() == "about:blank"
+                                        ),
+                                        None,
+                                    )
+                                    if reusable_blank is not None:
+                                        page = reusable_blank
+                                    else:
+                                        page = await context.new_page()
+                                        pages.append(page)
                                     await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
-                                    pages.append(page)
                                 else:
                                     page = matching[0]
                                     # 保持浏览器单一标签页不变量：自动清理多余的同源重复页

@@ -103,11 +103,26 @@ def prepare_profile_dir(profile_dir: str | Path) -> None:
                 pass
 
 
+def _should_lazy_start_pages(data_dir: Path | None = None) -> bool:
+    """在已激活自动采集且启用页面休眠时，冷启动仅开 about:blank，交由采集循环串行唤醒。
+
+    避免容器重启瞬间多个 Chrome 实例并发加载 5+ 个重型 SPA 冲高宿主机内存峰值；
+    首次人工登录阶段（ATTACH_ENABLED 不存在）仍正常打开各账号起始页以便 noVNC 登录。
+    """
+    resolved_data_dir = data_dir or Path(os.getenv("QUOTA_DATA_DIR", "/app/quota_data"))
+    return (
+        (resolved_data_dir / "ATTACH_ENABLED").exists()
+        and env_flag("QUOTA_PAGE_HIBERNATE", True)
+        and env_flag("QUOTA_LAZY_STARTUP", True)
+    )
+
+
 def build_chrome_command(
     instance: dict[str, Any],
     *,
     chrome_bin: str | None = None,
     proxy_server: str | None = None,
+    lazy_startup: bool = False,
 ) -> list[str]:
     """生成单个 Chrome CDP 实例的启动命令行。"""
     binary = chrome_bin or os.getenv("QUOTA_CHROME_BIN", "/usr/bin/webdock-chrome")
@@ -140,7 +155,10 @@ def build_chrome_command(
     ]
     if proxy.strip():
         args.append(f"--proxy-server={proxy.strip()}")
-    urls = [str(u).strip() for u in (instance.get("urls") or []) if str(u).strip()]
+    if lazy_startup:
+        urls = ["about:blank"]
+    else:
+        urls = [str(u).strip() for u in (instance.get("urls") or []) if str(u).strip()]
     args.extend(urls or ["about:blank"])
     return args
 
@@ -181,6 +199,8 @@ def start_browser_instance(
     chrome_bin: str | None = None,
     proxy_server: str | None = None,
     proc_root: Path = Path("/proc"),
+    lazy_startup: bool | None = None,
+    data_dir: Path | None = None,
 ) -> dict[str, Any]:
     """启动指定浏览器实例（若已在运行则直接复用）。"""
     port = int(instance["port"])
@@ -197,7 +217,13 @@ def start_browser_instance(
     log_root.mkdir(parents=True, exist_ok=True)
     log_path = log_root / ("chrome.log" if port == 9224 else f"chrome_{port}.log")
 
-    cmd = build_chrome_command(instance, chrome_bin=binary, proxy_server=proxy_server)
+    use_lazy = _should_lazy_start_pages(data_dir) if lazy_startup is None else bool(lazy_startup)
+    cmd = build_chrome_command(
+        instance,
+        chrome_bin=binary,
+        proxy_server=proxy_server,
+        lazy_startup=use_lazy,
+    )
     with open(log_path, "ab") as log_fp:
         proc = subprocess.Popen(
             cmd,

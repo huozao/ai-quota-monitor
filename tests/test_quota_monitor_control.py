@@ -122,6 +122,31 @@ def test_prepare_profile_dir_and_build_chrome_command(tmp_path: Path):
     assert "--proxy-server=http://127.0.0.1:7897" in cmd
     assert cmd[-1] == "https://chatgpt.com/codex"
 
+    lazy_cmd = quota_browser.build_chrome_command(
+        {
+            "port": 9225,
+            "profile_dir": str(profile),
+            "pos": "680,0",
+            "size": "680,768",
+            "urls": ["https://chatgpt.com/codex", "https://gemini.google.com/usage"],
+        },
+        chrome_bin="/usr/bin/webdock-chrome",
+        lazy_startup=True,
+    )
+    assert lazy_cmd[-1] == "about:blank"
+    assert "https://chatgpt.com/codex" not in lazy_cmd
+    assert "https://gemini.google.com/usage" not in lazy_cmd
+
+
+def test_should_lazy_start_pages_respects_attach_and_hibernate(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("QUOTA_PAGE_HIBERNATE", "true")
+    monkeypatch.setenv("QUOTA_LAZY_STARTUP", "true")
+    assert quota_browser._should_lazy_start_pages(tmp_path) is False
+    (tmp_path / "ATTACH_ENABLED").touch()
+    assert quota_browser._should_lazy_start_pages(tmp_path) is True
+    monkeypatch.setenv("QUOTA_PAGE_HIBERNATE", "false")
+    assert quota_browser._should_lazy_start_pages(tmp_path) is False
+
 
 def test_find_browser_pids_ignores_child_subprocesses(tmp_path: Path):
     proc_root = tmp_path / "proc"
