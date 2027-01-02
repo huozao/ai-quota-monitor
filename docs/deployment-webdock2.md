@@ -7,7 +7,7 @@
 ## 1. 架构拓扑与链路
 
 ```
-[ChatGPT / Claude / X]
+[ChatGPT / Claude / Gemini / Antigravity / X]
          ▲
          │ (出境代理: host.docker.internal:7897 / mihomo)
 ┌────────┴──────────────────────────────────────────────────────┐
@@ -66,22 +66,27 @@ VNC_PASSWORD=<自定义强密码>
 # 代理设置（指向宿主机的本地代理网关，访问 ChatGPT/Claude 必需）
 CHROME_PROXY_SERVER=http://host.docker.internal:7897
 
-# 多账号声明（格式：id:端口:用户别名）
-# 端口 9224 为首实例，9225 为次实例（各占一半屏幕 680x768 并列排布）
+# 多账号声明（支持 QUOTA_CODEX_ACCOUNTS 简写，或使用 QUOTA_ACCOUNTS JSON 声明多平台与账号归组）
+# 端口 9224 为首实例（ishell168），9225 为次实例（www.nada.cn，各占一半屏幕 680x768 并列排布）
+# 现行生产通过 QUOTA_ACCOUNTS 配置 codex / codex_2 / agy / gemini / claude / x-thsottiaux 及 group 归组：
+# QUOTA_ACCOUNTS=[{"id":"codex","kind":"codex","port":9224,"name":"Codex (ishell168)","group":"ishell168"},{"id":"codex_2","kind":"codex","port":9225,"name":"Codex (www.nada.cn)","group":"www.nada.cn"},{"id":"agy","kind":"agy","port":9225,"name":"Antigravity (www.nada.cn)","group":"www.nada.cn"},{"id":"gemini","kind":"gemini","port":9225,"name":"Gemini (www.nada.cn)","group":"www.nada.cn"},{"id":"claude","kind":"claude","port":9224,"name":"Claude","group":"ishell168"},{"id":"x-thsottiaux","kind":"x","port":9224,"account":"thsottiaux","name":"@thsottiaux"}]
 QUOTA_CODEX_ACCOUNTS="codex:9224:ishell168,codex_2:9225:www.nada.cn"
 
 # 账号与浏览器容器开关（默认值均为 true / 空；可在管理页 /v1/quota/manage 运行时覆盖）
 QUOTA_CODEX_ENABLED=true
 QUOTA_CLAUDE_ENABLED=true
+QUOTA_GEMINI_ENABLED=true
+QUOTA_AGY_ENABLED=true
 QUOTA_X_ENABLED=true
 QUOTA_DISABLED_TARGETS=
 QUOTA_DISABLED_BROWSERS=
 
-# 轮询策略、页面休眠与保留周期
+# 轮询策略、页面休眠、冷启动按需加载与保留周期
 QUOTA_POLL_MINUTES_MIN=20
 QUOTA_POLL_MINUTES_MAX=30
 QUOTA_PAGE_SETTLE_SECONDS=5
 QUOTA_PAGE_HIBERNATE=true
+QUOTA_LAZY_STARTUP=true
 QUOTA_RETENTION_DAYS=7
 QUOTA_REPORT_TIMES="08:00,13:00,20:00"
 
@@ -309,6 +314,14 @@ services:
   4. **控制台 4 卡并排展示**：`infra` `console-quota.html` 原写死 3 列网格导致第 4 张卡折到长截图下方，已升级为 `repeat(auto-fit, minmax(270px, 1fr))`（同步更新 `infra/tests/test-server-roles.sh` 守卫）。
   5. **休眠锚点含句柄导致 X 目标唤醒死锁（2026-12-05 修复）**：休眠 URL `about:blank#quota-target=x-<handle>` 自带 `<handle>` 子串；`cc65c77` 将 `elif kind == "x" and ...:` 拆成外层 `elif kind == "x":` + 内层 `if handle not in url:` 后，因内层为假且阻断了落入 `elif "about:blank"` 分支，导致 X 标签页首次休眠后永久卡在 `about:blank` 报 `schema_changed` 且无截图。已抽取 `_needs_wake_navigation()` 优先判定 `about:blank` 并对 X URL 做正则路径边界校验。
 
+### 案例 12：2027-01 冷启动多 SPA 并发诱发 16 GB 宿主机 WSL2 换页卡死与按需加载治理
+- **现象（2027-01-02 发现）**：在 16 GB 物理内存的 WebDock2（同时运行 `Ubuntu-24.04-WebDock` 11 个容器与 `Ubuntu-24.04-ProductCenter`）上重建 `quota-monitor` 后约 1 分钟，WSL2 VM（`vmmemWSL`）飙至 9.8 GB、CPU 持续 ~266% 满载，宿主机可用内存跌至 ~820 MB，导致 `wsl -d Ubuntu-24.04-WebDock` 持续报 `Wsl/Service/0x8007274c`、`txecs` 隧道超时失联。
+- **根因**：旧版 `quota_monitor/browser.py` 启动两个 Chrome 实例时，把所有活跃目标 URL 一次性传给命令行（9224 并发打开 3 个页 + 9225 并发打开 2~3 个页），冷启动瞬间 5~6 个重型 React/SPA 页面同时水合，瞬时内存峰值冲爆宿主机剩余内存，引发 WSL2 剧烈换页死循环。
+- **解法（`09f06ff`）**：
+  1. 在 `browser.py` 新增 `_should_lazy_start_pages()`：当 `ATTACH_ENABLED` 存在且 `QUOTA_PAGE_HIBERNATE=true`（默认 `QUOTA_LAZY_STARTUP=true`）时，Chrome 冷启动仅打开单个 `about:blank`（首次人工登录阶段无 `ATTACH_ENABLED` 时仍打开各目标起始页）。
+  2. 在 `app.py` `_run()` 中优先复用未被认领的裸 `about:blank` 标签页，逐个目标串行 `goto -> _capture -> _hibernate_page`，保证任意时刻最多只有 1 个重型 SPA 处于活跃渲染状态。
+- **实测效果**：升级至 `8a33fdc` 承载 6 路活跃采集（含 Codex、Antigravity、Gemini、双 X）重建启动全程零抖动，`quota-monitor` 常驻内存稳定在 **~743 MiB**，宿主机可用内存保持 **4.1 GiB**。
+
 ---
 
 ## 8. 核心交付准则与部署闭环 (SSOT)
@@ -330,8 +343,10 @@ services:
   - **看板前端升级**：`infra` `roles/server/tencent/files/console-quota.html` 升级支持 `accountGroupCard`，将 6 路采集收敛为 4 张横向并排卡片（`ishell168`、`www.nada.cn`、`@thsottiaux`、`Varun Mohan`），卡片内彩色圆点与综合趋势图线条严格同色，底部支持 `📈 综合趋势` 与 `🖥️ Codex` / `🖥️ AGY` / `🖥️ Gemini` 截图一键切换。
 - **版本定位**：应用 `main` 提交 `8a33fdce697456981b962a416f5c8502dfabeb9d`，发布运行 [53247840524](https://github.com/huozao/ai-quota-monitor/actions/runs/53247840524)。生产运行版本以容器镜像和 infra 的 `QUOTA_IMAGE` 为准，后续仅改文档的 main 提交无需换版。
 - **部署**：infra PR #137 合入 `2d2edfb`（包含 `console-quota.html` 与 `secrets/webdock2.enc.env` 的 `QUOTA_IMAGE` 和带 `group` 的 `QUOTA_ACCOUNTS`）。WebDock2 快进并运行 `scripts/render.sh webdock2` 后仅重建 `quota-monitor`（容器 `34230b84cac3`，镜像摘要 `sha256:5b526568cda2e70972ffb54d3dc5355197a95ecbfa8f58e3d8adaae9482410c4`，主 `webdock` 容器 `2d2854357214` 未重启）；`txecs` 快进并运行 `roles/server/tencent/apply.sh`，`/usr/local/share/site-entry/console-quota.html` SHA256 `e51aee5181d76d6c4e7f1af7d76f1a00b670499c9d9abf3f5494ea2d54bb13e4` 与仓库正本一致，权限 `root:www-data 0640`，`nginx -t` 通过。
-- **验收**：本地 125 项测试全部通过。容器 `34230b84cac3` 为 `healthy`（内存 `743.3 MiB`，宿主机可用内存 `4.1 GiB`），`/healthz` 本机与 `txecs` 隧道均返回 HTTP 200。首轮串行自然采集 `17294–17299`（`codex`、`x-thsottiaux`、`x-_mohansolo`、`codex_2`、`agy`、`gemini`）全部 `healthy`，采集后 9224（3 页）与 9225（3 页）全部休眠无孤儿页。经 `txecs` 隧道核对：`agy` 记录 `17298` 准确解析 `Gemini Models`（5h `59%`、周 `89%`）、`Claude and GPT models`（5h `100%`、周 `50%`）及 `Google AI Pro`，置信度 `100%`；`www.nada.cn` 四色综合趋势图（`53,006 B`）与同屏双组 Antigravity 截图（`101,787 B`）均返回 HTTP 200（`image/png`）且视觉核验通过。
-- **验证边界**：未主动触发真实飞书消息，也未验证 Authelia 登录后的公网浏览器实时渲染；待下一档定时日报或公网刷新看板后可进一步核对。
+- **验收**：本地 125 项测试全部通过。容器 `34230b84cac3` 为 `healthy`（内存 `743.3 MiB`，宿主机可用内存 `4.1 GiB`），`/healthz` 本机与 `txecs` 隧道均返回 HTTP 200。首轮串行自然采集 `17294–17299`（`codex`、`x-thsottiaux`、`x-_mohansolo`、`codex_2`、`agy`、`gemini`）全部 `healthy`，采集后 9224（3 页）与 9225（3 页）全部休眠无孤儿页。经 `txecs` 隧道核对：`agy` 记录 `17298` 准确解析 `Gemini Models`（5h `59%`、周 `89%`）、`Claude and GPT models`（5h `100%`、周 `50%`）及 `Google AI Pro`，置信度 `100%`；`www.nada.cn` 四色综合趋势图（`53,006 B`）与同屏双组 Antigravity 截图（`101,787 B`）均返回 HTTP 200（`image/png`）且视觉核验通过。截至 14:10 SGT 已稳定完成 4 轮以上连续自然休眠唤醒采集（`17294–17323`，6 路全 `healthy`）；13:19 SGT 午报（通知 `id=49`，HTTP 200）已自然送达，附带 `ishell168` 与 `www.nada.cn` 两张账号综合趋势图及 4 张现场截图。
+- **已知观察与后续可优化项（暂按用户要求保持现状）**：
+  - **Antigravity 相对倒计时与周百分比微抖触发误报**：13:44 SGT 通知 `id=50`（`quota.reset`）由 `agy` 记录 `17310`（`88%`, `4 days, 22 hours`）-> `17316`（`89%`, `4 days, 21 hours`）触发。根因是 `weekly_reset_candidate` 的 `(reset_changed and delta > 0)` 对相对倒计时字符串每小时自然变化敏感，遇 1% 统计微回弹即判定重置。后续改进方向：在 `core.py` 对 `weekly_reset_candidate` / `third_party_weekly_reset_candidate` 改为对比 `*_reset_at_iso` 绝对时间跳变（如延后 > 6 小时）或要求更大 `delta` 阈值（如 `>= 10%`）。
+  - **验证边界**：未登录 Authelia 在公网浏览器实时截屏验证页面，已核对 `txecs` 线上 `console-quota.html` 哈希与 `infra main` 一致且 API/PNG 全部 200。
 
 ### 2027-01-02 Gemini / Antigravity 额度监控上线与冷启动防 OOM 优化
 
