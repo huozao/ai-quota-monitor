@@ -16,7 +16,7 @@
 │  Docker 容器: quota-monitor (ghcr.io/huozao/ai-quota-monitor) │
 │   ├── DISPLAY=:101 (Xvfb 1366x768, x11vnc :5902, noVNC :6082) │
 │   ├── Chrome #1 (port 9224): 主账号 codex (ishell168) + claude│
-│   ├── Chrome #2 (port 9225): 辅账号 codex_2 (www.nada.cn)     │
+│   ├── Chrome #2 (port 9225): 辅账号 codex_2 + gemini (www.nada.cn)│
 │   ├── FastAPI 服务 (port 8001 -> 宿主机 18002)                │
 │   └── SQLite & 截图持久化卷                                   │
 └───────────────────────────────────────────────────────────────┘
@@ -322,6 +322,18 @@ services:
 ---
 
 ## 9. 交接与生产验收
+
+### 2027-01-02 Gemini / Antigravity 额度监控上线与冷启动防 OOM 优化
+
+- **需求与实现**：在 WebDock2 已登录 `www.nada.cn@gmail.com` 的 Chrome #2（CDP 端口 `9225`）上新增 Google Gemini 额度页（`https://gemini.google.com/usage`，与 Antigravity Gemini Pro 共享额度）监控，并同步在网页看板与飞书日报展示。
+  - `quota_monitor/core.py`、`browser.py`、`app.py` 原生支持 `gemini` 平台类型、`QUOTA_GEMINI_ACCOUNTS` / `QUOTA_GEMINI_ENABLED` 及 `QUOTA_ACCOUNTS` JSON 配置；支持中英文页面分段解析（`当前用量`/`Current usage`、`每周限额`/`Weekly limit`、方案徽章 `PRO`），并在 `normalize_reset()` 中补齐中文月日时刻（`1月7日15:17`）、24 小时裸时钟（`5:17`）及英文 `Jan 7 at 3:17 PM` / `Wed at 3:17 PM` 归一化；标签页与休眠锚点 `about:blank#quota-target=gemini` 与同端口 `codex_2` 隔离。
+  - **冷启动防 OOM 优化**：在已激活 `ATTACH_ENABLED` 且启用 `QUOTA_PAGE_HIBERNATE` 时，Chrome 冷启动仅以 `about:blank` 打开，交由采集循环串行唤醒并立即休眠（并复用裸 `about:blank` 标签页），避免重启瞬间并发渲染 5 个重型 SPA 冲高 16 GB 宿主机内存峰值（未激活 `ATTACH_ENABLED` 的首次人工登录阶段仍照旧打开各账号起始页）。
+- **版本定位**：应用 `main` 提交 `d423d0394d1a614af3e6593adc881167ac748247`（Gemini 监控，发布运行 [53238505099](https://github.com/huozao/ai-quota-monitor/actions/runs/53238505099)）及 `09f06ffb214a6608933a3d38b825a1ecca1320d7`（冷启动按需加载优化，发布运行 [53240824851](https://github.com/huozao/ai-quota-monitor/actions/runs/53240824851)）。生产运行版本以容器镜像和 infra 的 `QUOTA_IMAGE` 为准，后续仅改文档的 main 提交无需换版。
+- **部署与恢复**：
+  - infra PR #134（`9cfa84e`）在 `secrets/webdock2.enc.env` 中设置 `QUOTA_ACCOUNTS` 启用端口 `9225` 的 `Gemini (www.nada.cn)` 并更新镜像 pin；首次冷启动期间因 5 个重型页并发加载叠加宿主机 16 GB 内存余量紧张触发 WSL2 换页抖动，经授权执行 `wsl --shutdown` 并通过 `WebDock2WSLKeepAlive` / `ProductCenterWSLKeepAlive` 完整恢复后，infra PR #135（`759e74c`）进一步将 `QUOTA_IMAGE` 切换至冷启动优化版 `sha-09f06ffb214a6608933a3d38b825a1ecca1320d7`。
+  - WebDock2 快进 `main` 到 `759e74c` 并运行 `scripts/render.sh webdock2` 后，仅重建 `quota-monitor`（容器 `7310a3d88127`，镜像摘要 `sha256:c2a7a705f1b9607fa3d0490a161350ab9a12dfcfa9131a19e48f6b5a62c67867`）；主 `webdock` 容器 ID 保持 `2d2854357214` 未重启。未改动 `console-quota.html` 静态页与 nginx 配置（看板卡片由后端 `card.metrics` 与 `provider_order` 自动驱动）。
+- **验收**：本地 121 项测试全部通过。容器 `7310a3d88127` 为 `healthy`（内存 `1.089 GiB`，宿主机可用内存 `3.7 GiB`），`/healthz` 本机与 `txecs` 隧道（`127.0.0.1:16094`）均返回 HTTP 200，CDP 9224/9225 均为 `true`。首轮串行自然采集 `17279–17283`（`codex`、`x-thsottiaux`、`x-_mohansolo`、`codex_2`、`gemini`）全部 `healthy`；采集后 Chrome 9224（3 页）与 9225（2 页）全部精准休眠且无孤儿标签页。经 `txecs` 隧道核对 `/v1/quota/history?limit=150`：`provider_order` 为 `['codex', 'codex_2', 'gemini', 'x-thsottiaux', 'x-_mohansolo']`，`gemini` 记录 `17283` 卡片显示 `✦ Gemini (www.nada.cn)`、`当前用量 100%`（`重置 13:17 · 1h 54min`）、`周额度 100%`（`重置 1/7 23:17 · 5d 11h`）与 `方案 PRO`，置信度 `100%`；同轮截图（`38,839 B`）与周趋势图（`49,160 B`）经 `txecs` 隧道均返回 HTTP 200（`image/png`）。
+- **验证边界**：未主动触发真实飞书消息，也未验证 Authelia 登录后的公网浏览器渲染；飞书日报与周重置提醒复用统一卡片模型与 `weekly_reset_candidate`，待下一档定时日报自然发送后可在 `/v1/quota/notifications` 核对真实送达记录。
 
 ### 2026-12-27 X 跨句重置预告的新加坡时间修复上线
 
