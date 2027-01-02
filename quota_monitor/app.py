@@ -11,6 +11,7 @@ import re
 import sqlite3
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
@@ -30,9 +31,10 @@ from .browser import (
     stop_browser_instance,
     url_matches_target,
 )
-from .chart import generate_weekly_trend_chart
+from .chart import generate_multi_series_trend_chart, generate_weekly_trend_chart
 from .translate import get_cached, set_cached, translate_text
 from .core import (
+    agy_quota_sections,
     alertable_posts,
     claude_reset_sections,
     codex_reset_sections,
@@ -55,6 +57,7 @@ from .core import (
     resolve_accounts,
     save_control_state,
     set_meta,
+    third_party_weekly_reset_candidate,
     weekly_reset_candidate,
 )
 
@@ -337,6 +340,8 @@ def _parse(provider: str, text: str) -> tuple[dict[str, Any], float, str]:
     is_usage_view = any(x in lowered for x in (
         "your usage", "plan limits", "usage limits", "current usage",
         "log out", "sign out", "用量限额", "当前用量", "每周限额",
+        "gemini models", "weekly limit remaining", "five hour limit remaining",
+        "usage settings loaded", "manage your plan, model quota",
     ))
     if not is_usage_view and any(x in lowered for x in (
         "log in to ", "sign in to ", "log in with ", "sign in with ", "please log in", "please sign in",
@@ -349,6 +354,77 @@ def _parse(provider: str, text: str) -> tuple[dict[str, Any], float, str]:
         "loading usage settings", "loading settings",
     )):
         return {}, 0.0, "loading"
+    if provider_kind(provider) == "agy":
+        fields: dict[str, Any] = {}
+        sections = agy_quota_sections(text)
+        g_buckets = sections.get("gemini") or {}
+        tp_buckets = sections.get("third_party") or {}
+
+        g_5h = g_buckets.get("five_hour") or {}
+        g_week = g_buckets.get("weekly") or {}
+        if g_5h.get("remaining"):
+            rem = str(g_5h["remaining"]).strip()
+            fields["remaining"] = rem
+            try:
+                fields["used"] = f"{100.0 - float(rem.replace(',', '').rstrip('%')):g}%"
+            except ValueError:
+                pass
+            fields["unit"] = "%"
+            fields["window"] = "5-hour"
+        if g_5h.get("reset_at"):
+            fields["reset_at"] = g_5h["reset_at"]
+
+        if g_week.get("remaining"):
+            w_rem = str(g_week["remaining"]).strip()
+            fields["weekly_remaining"] = w_rem
+            try:
+                fields["weekly_used_percent"] = f"{100.0 - float(w_rem.replace(',', '').rstrip('%')):g}%"
+            except ValueError:
+                pass
+        if g_week.get("reset_at"):
+            fields["weekly_reset_at"] = g_week["reset_at"]
+
+        tp_5h = tp_buckets.get("five_hour") or {}
+        tp_week = tp_buckets.get("weekly") or {}
+        if tp_5h.get("remaining"):
+            t_rem = str(tp_5h["remaining"]).strip()
+            fields["third_party_remaining"] = t_rem
+            try:
+                fields["third_party_used"] = f"{100.0 - float(t_rem.replace(',', '').rstrip('%')):g}%"
+            except ValueError:
+                pass
+        if tp_5h.get("reset_at"):
+            fields["third_party_reset_at"] = tp_5h["reset_at"]
+
+        if tp_week.get("remaining"):
+            tw_rem = str(tp_week["remaining"]).strip()
+            fields["third_party_weekly_remaining"] = tw_rem
+            try:
+                fields["third_party_weekly_used_percent"] = f"{100.0 - float(tw_rem.replace(',', '').rstrip('%')):g}%"
+            except ValueError:
+                pass
+        if tp_week.get("reset_at"):
+            fields["third_party_weekly_reset_at"] = tp_week["reset_at"]
+
+        if sections.get("plan"):
+            fields["plan"] = sections["plan"]
+
+        has_quota = bool(
+            fields.get("remaining")
+            or fields.get("weekly_remaining")
+            or fields.get("third_party_remaining")
+            or fields.get("third_party_weekly_remaining")
+        )
+        if not has_quota:
+            stripped_text = text.strip()
+            if (
+                len(stripped_text) < 40
+                or any(x in lowered for x in ("loading", "正在加载", "general settings loaded"))
+                or ("manage your plan, model quota" in lowered and "%" not in stripped_text)
+            ):
+                return fields, 0.2, "loading"
+            return fields, 0.3 if fields else 0.0, "partial" if fields else "schema_changed"
+        return fields, min(1.0, 0.5 + 0.08 * len(fields)), "healthy"
     if provider_kind(provider) == "gemini":
         fields: dict[str, Any] = {}
         used_pat = r"(?:(?:used|已使用|已用)\s*[:：]?\s*([\d,.]+\s*%)|([\d,.]+\s*%)\s*(?:used|已使用|已用))"
@@ -901,7 +977,14 @@ PROVIDER_LABELS = {
     "codex": {"name": "Codex", "icon": "֎", "color": "blue", "tag_color": "blue"},
     "claude": {"name": "Claude", "icon": "✴️", "color": "orange", "tag_color": "orange"},
     "gemini": {"name": "Gemini", "icon": "✦", "color": "purple", "tag_color": "purple"},
-    "agy": {"name": "AGY", "icon": "∩", "color": "wathet", "tag_color": "wathet"},
+    "agy": {"name": "Antigravity", "icon": "∩", "color": "green", "tag_color": "green"},
+}
+SERIES_COLORS = {
+    "codex": "#77b5ff",
+    "agy": "#42d39b",
+    "agy_third_party": "#fb923c",
+    "gemini": "#c084fc",
+    "claude": "#f4bd61",
 }
 STATUS_LABELS = {
     "healthy": "正常", "stale": "数据过期", "auth_required": "需重新登录",
@@ -985,6 +1068,8 @@ def _with_absolute_resets(fields: dict[str, Any]) -> dict[str, Any]:
         ("reset_at", "reset_at_iso"),
         ("weekly_reset_at", "weekly_reset_at_iso"),
         ("monthly_reset_at", "monthly_reset_at_iso"),
+        ("third_party_reset_at", "third_party_reset_at_iso"),
+        ("third_party_weekly_reset_at", "third_party_weekly_reset_at_iso"),
         ("resets_expires_at", "resets_expires_at_iso"),
     ):
         moment = normalize_reset(fields.get(source), now)
@@ -1114,7 +1199,8 @@ def build_quota_card(item: dict[str, Any]) -> dict[str, Any]:
     weekly_reset = _reset_phrase(fields, "weekly_reset_at")
 
     has_monthly_only = fields.get("monthly_remaining") is not None and fields.get("remaining") is None and weekly_remaining is None
-    short_window_label = "当前用量" if kind == "gemini" else "5h"
+    short_window_label = "当前用量" if kind == "gemini" else ("Gemini 5h" if kind == "agy" else "5h")
+    weekly_window_label = "Gemini 周" if kind == "agy" else "周额度"
     metrics = [] if has_monthly_only else [
         {
             "key": "5h",
@@ -1127,7 +1213,7 @@ def build_quota_card(item: dict[str, Any]) -> dict[str, Any]:
         },
         {
             "key": "weekly",
-            "label": "周额度",
+            "label": weekly_window_label,
             "value": weekly_remaining if weekly_remaining is not None else "暂无数据",
             "color": _quota_color(weekly_left),
             "note": f"重置 {weekly_reset}" if weekly_reset else "",
@@ -1135,7 +1221,57 @@ def build_quota_card(item: dict[str, Any]) -> dict[str, Any]:
             "reset_at": fields.get("weekly_reset_at"),
         },
     ]
-    if fields.get("monthly_remaining") is not None:
+    sub_sections: list[dict[str, Any]] = []
+    if kind == "agy":
+        tp_five = fields.get("third_party_remaining")
+        tp_five_left = percent(tp_five)
+        tp_five_reset = _reset_phrase(fields, "third_party_reset_at")
+        tp_week = fields.get("third_party_weekly_remaining")
+        tp_week_left = percent(tp_week)
+        tp_week_reset = _reset_phrase(fields, "third_party_weekly_reset_at")
+        tp_metrics = [
+            {
+                "key": "third_party_5h",
+                "label": "Claude/GPT 5h",
+                "value": tp_five if tp_five is not None else "暂无数据",
+                "color": _quota_color(tp_five_left),
+                "note": f"重置 {tp_five_reset}" if tp_five_reset else "",
+                "reset_at_iso": fields.get("third_party_reset_at_iso"),
+                "reset_at": fields.get("third_party_reset_at"),
+            },
+            {
+                "key": "third_party_weekly",
+                "label": "Claude/GPT 周",
+                "value": tp_week if tp_week is not None else "暂无数据",
+                "color": _quota_color(tp_week_left),
+                "note": f"重置 {tp_week_reset}" if tp_week_reset else "",
+                "reset_at_iso": fields.get("third_party_weekly_reset_at_iso"),
+                "reset_at": fields.get("third_party_weekly_reset_at"),
+            },
+        ]
+        if tp_five is not None or tp_week is not None:
+            metrics.extend(tp_metrics)
+        sub_sections = [
+            {
+                "key": "agy_gemini",
+                "label": "AGY · Gemini",
+                "series_color": SERIES_COLORS["agy"],
+                "metrics": [
+                    {**metrics[0], "label": "5h"},
+                    {**metrics[1], "label": "周额度"},
+                ],
+            },
+            {
+                "key": "agy_third_party",
+                "label": "AGY · Claude/GPT",
+                "series_color": SERIES_COLORS["agy_third_party"],
+                "metrics": [
+                    {**tp_metrics[0], "label": "5h"},
+                    {**tp_metrics[1], "label": "周额度"},
+                ],
+            },
+        ]
+    elif fields.get("monthly_remaining") is not None:
         monthly_left = percent(fields.get("monthly_remaining"))
         monthly_reset = _reset_phrase(fields, "monthly_reset_at")
         metrics.append({
@@ -1203,9 +1339,18 @@ def build_quota_card(item: dict[str, Any]) -> dict[str, Any]:
     meta_parts.append(f"解析置信度：{conf_str}")
     meta_text = " · ".join(meta_parts)
 
-    return {
+    short_label_map = {
+        "codex": "Codex",
+        "claude": "Claude",
+        "gemini": "Gemini 网页",
+        "agy": "Antigravity",
+    }
+    card_payload: dict[str, Any] = {
         "provider": provider,
         "kind": "quota",
+        "service_kind": kind,
+        "service_label": short_label_map.get(kind, label.get("name", provider)),
+        "series_color": SERIES_COLORS.get(kind, "#77b5ff"),
         "icon": label.get("icon", "•"),
         "title": label.get("name", provider),
         "status": status,
@@ -1217,6 +1362,9 @@ def build_quota_card(item: dict[str, Any]) -> dict[str, Any]:
         "screenshot_url": screenshot_url,
         "trend_url": f"{PUBLIC_API_PREFIX}/providers/{provider}/trend.png",
     }
+    if sub_sections:
+        card_payload["sub_sections"] = sub_sections
+    return card_payload
 
 
 def _provider_segments(item: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1324,7 +1472,11 @@ async def _notify(event: str, title: str, *, summary: str = "", subtitle: str = 
             stem = path.stem
             if stem.endswith("-trend"):
                 provider_key = stem[:-len("-trend")]
-                caption = f"{_provider_label(provider_key).get('name', provider_key)} 周限额趋势"
+                if provider_key.startswith("group-"):
+                    group_label = provider_key[len("group-"):]
+                    caption = f"{group_label} 额度综合趋势"
+                else:
+                    caption = f"{_provider_label(provider_key).get('name', provider_key)} 周限额趋势"
             else:
                 base, sep, suffix = stem.rpartition("-")
                 provider_key = base if (sep and suffix.isdigit()) else stem.split("-")[0]
@@ -1644,6 +1796,23 @@ async def _capture(page: Any, provider: str) -> dict[str, Any]:
                     fields["weekly_remaining"] = f"{100.0 - weekly_used:g}%"
                 confidence = max(confidence, 0.9)
                 status = "healthy"
+        if provider_kind(provider) == "agy" and status == "healthy":
+            # 将右侧 Usage 弹窗滚动到 Gemini Models 靠顶位置，尽量使 Gemini Models 与 Claude & GPT models 同屏入镜
+            try:
+                await page.evaluate(
+                    """() => {
+                        const candidates = [...document.querySelectorAll('div,section,main')];
+                        for (const el of candidates) {
+                            if (el.scrollHeight > el.clientHeight + 40 && (el.innerText || '').includes('Gemini Models')) {
+                                el.scrollTop = Math.min(el.scrollHeight - el.clientHeight, 175);
+                                break;
+                            }
+                        }
+                    }"""
+                )
+                await page.wait_for_timeout(200)
+            except Exception:
+                pass
     except Exception as exc:  # 保留失败记录，不能静默丢失截图/错误
         error = type(exc).__name__ + ": " + str(exc)[:500]
         status = "network_error"
@@ -1660,6 +1829,7 @@ async def _capture(page: Any, provider: str) -> dict[str, Any]:
     ).fetchone()
     reset_key = f"{provider}:{fields.get('reset_at','')}" if fields.get("reset_at") else None
     reset_detected = False
+    third_party_reset_detected = False
     limit_reset_detected = False
     old_fields: dict[str, Any] = {}
     if provider_kind(provider) != "x" and provider != X_PROVIDER and previous and status == "healthy" and previous["status"] == "healthy":
@@ -1668,6 +1838,10 @@ async def _capture(page: Any, provider: str) -> dict[str, Any]:
         except json.JSONDecodeError:
             old_fields = {}
         reset_detected = weekly_reset_candidate(
+            {"status": status, "fields": fields},
+            {"status": previous["status"], "fields": old_fields},
+        )
+        third_party_reset_detected = third_party_weekly_reset_candidate(
             {"status": status, "fields": fields},
             {"status": previous["status"], "fields": old_fields},
         )
@@ -1685,6 +1859,14 @@ async def _capture(page: Any, provider: str) -> dict[str, Any]:
     if reset_detected:
         reset_detected = record_event_once(
             conn, event_key(provider, {"weekly_reset_at": fields.get("weekly_reset_at"), "weekly_remaining": fields.get("weekly_remaining")}), provider, captured_at,
+            {"provider": provider, "fields": fields, "screenshot_sha256": digest},
+        )
+    if third_party_reset_detected:
+        third_party_reset_detected = record_event_once(
+            conn,
+            f"{provider}:third_party_weekly:{fields.get('third_party_weekly_reset_at') or fields.get('third_party_weekly_remaining') or 'unknown'}",
+            provider,
+            captured_at,
             {"provider": provider, "fields": fields, "screenshot_sha256": digest},
         )
     if limit_reset_detected:
@@ -1752,6 +1934,31 @@ async def _capture(page: Any, provider: str) -> dict[str, Any]:
             ],
             screenshot_paths=reset_paths,
             dedup_key=f"quota:weekly_reset:{provider}:{fields.get('weekly_reset_at','')}",
+        )
+    if third_party_reset_detected:
+        label = _provider_label(provider)
+        cells = [{
+            "name": "剩余",
+            "value": f"<font color='green'>**{fields.get('third_party_weekly_remaining', '未知')}**</font>",
+        }]
+        if old_fields.get("third_party_weekly_remaining"):
+            cells[0]["note"] = f"<font color='grey'>重置前 {old_fields['third_party_weekly_remaining']}</font>"
+        next_reset = _reset_phrase(fields, "third_party_weekly_reset_at")
+        if next_reset:
+            cells.append({"name": "下次重置", "value": f"**{next_reset}**"})
+        moment = datetime.fromisoformat(captured_at).astimezone(_display_tz())
+        await _notify(
+            "quota.reset",
+            f"{label['name']} Claude/GPT 周额度已重置",
+            subtitle=f"检测于 {moment:%Y/%m/%d %H:%M} · {TZ_LABEL}",
+            level="warn",
+            tags=[{"text": "周额度", "color": "orange"}],
+            segments=[
+                {"kind": "text", "text": f"**♻️ {label['name']} Claude/GPT 周额度**"},
+                {"kind": "fields", "fields": cells},
+            ],
+            screenshot_paths=[Path(screenshot_path)] if screenshot_path and Path(screenshot_path).is_file() else [],
+            dedup_key=f"quota:third_party_weekly_reset:{provider}:{fields.get('third_party_weekly_reset_at','')}",
         )
     if limit_reset_detected:
         label = _provider_label(provider)
@@ -1867,6 +2074,8 @@ def _needs_wake_navigation(current_url: str, target: dict[str, Any]) -> bool:
         return "/codex/cloud/settings/" not in lowered
     if kind == "gemini":
         return "gemini.google.com/usage" not in lowered
+    if kind == "agy":
+        return "antigravity.google.com/remote" not in lowered or "settingsscreen=usage" not in lowered
     if kind == "x":
         provider = str(target.get("id") or "")
         handle = str(target.get("account") or _x_handle(provider)).strip().lstrip("@").lower()
@@ -2048,21 +2257,45 @@ async def _maybe_daily_report(captured: list[dict[str, Any]]) -> None:
     shot_paths: list[Path] = []
     conn_rep = _db()
     try:
-        for item in quota_items:
-            provider = item["provider"]
+        groups = build_account_groups(get_active_targets())
+        quota_by_id = {item["provider"]: item for item in quota_items}
+        emitted_group_providers: set[str] = set()
+        for grp in groups:
+            grp_providers = [pid for pid in grp["providers"] if pid in quota_by_id]
+            if not grp_providers:
+                continue
+            emitted_group_providers.update(grp_providers)
             try:
-                trend_bytes = generate_weekly_trend_chart(
-                    provider=provider,
+                specs = _group_series_specs(grp)
+                trend_bytes = generate_multi_series_trend_chart(
                     conn=conn_rep,
-                    title_label=_provider_label(provider).get("name", provider),
+                    series_specs=specs,
+                    title=f"{grp['title']} · 额度趋势",
                     days=RETENTION_DAYS,
                     tz=_display_tz(),
                 )
-                trend_path = SCREENSHOT_DIR / f"{provider}-trend.png"
+                safe_gid = re.sub(r"[^a-zA-Z0-9_.-]", "_", str(grp["id"]))
+                trend_path = SCREENSHOT_DIR / f"group-{safe_gid}-trend.png"
                 trend_path.write_bytes(trend_bytes)
                 trend_paths.append(trend_path)
             except Exception as trend_err:
-                LOG.warning("failed to generate trend chart for %s: %s", provider, trend_err)
+                LOG.warning("failed to generate group trend chart for %s: %s", grp["id"], trend_err)
+        for item in quota_items:
+            provider = item["provider"]
+            if provider not in emitted_group_providers:
+                try:
+                    trend_bytes = generate_weekly_trend_chart(
+                        provider=provider,
+                        conn=conn_rep,
+                        title_label=_provider_label(provider).get("name", provider),
+                        days=RETENTION_DAYS,
+                        tz=_display_tz(),
+                    )
+                    trend_path = SCREENSHOT_DIR / f"{provider}-trend.png"
+                    trend_path.write_bytes(trend_bytes)
+                    trend_paths.append(trend_path)
+                except Exception as trend_err:
+                    LOG.warning("failed to generate trend chart for %s: %s", provider, trend_err)
             if item.get("screenshot_path"):
                 p = Path(item["screenshot_path"])
                 if p.is_file():
@@ -2432,6 +2665,15 @@ def _quota_public(fields: dict[str, Any]) -> dict[str, Any]:
         "weekly_remaining": fields.get("weekly_remaining"),
         "monthly_used": fields.get("monthly_used_percent"),
         "monthly_remaining": fields.get("monthly_remaining"),
+        "third_party_used": fields.get("third_party_used"),
+        "third_party_remaining": fields.get("third_party_remaining"),
+        "third_party_weekly_used": fields.get("third_party_weekly_used_percent"),
+        "third_party_weekly_remaining": fields.get("third_party_weekly_remaining"),
+        "third_party_reset_at": fields.get("third_party_reset_at"),
+        "third_party_reset_at_iso": fields.get("third_party_reset_at_iso"),
+        "third_party_weekly_reset_at": fields.get("third_party_weekly_reset_at"),
+        "third_party_weekly_reset_at_iso": fields.get("third_party_weekly_reset_at_iso"),
+        "plan": fields.get("plan"),
         "credits_remaining": fields.get("credits_remaining"),
         "resets_available": fields.get("resets_available"),
         "resets_expires_at": fields.get("resets_expires_at"),
@@ -2501,6 +2743,84 @@ def _disabled_target_ids() -> set[str]:
     return {t["id"] for t in get_all_targets() if not t.get("effective_enabled", True)}
 
 
+def _provider_series_defs(target: dict[str, Any]) -> list[dict[str, Any]]:
+    pid = str(target["id"])
+    kind = str(target.get("kind") or provider_kind(pid))
+    if kind == "agy":
+        return [
+            {
+                "provider": pid,
+                "key": "primary",
+                "label": "AGY · Gemini",
+                "color": SERIES_COLORS["agy"],
+                "remaining_key": "weekly_remaining",
+                "used_key": "weekly_used_percent",
+            },
+            {
+                "provider": pid,
+                "key": "third_party",
+                "label": "AGY · Claude/GPT",
+                "color": SERIES_COLORS["agy_third_party"],
+                "remaining_key": "third_party_weekly_remaining",
+                "used_key": "third_party_weekly_used_percent",
+            },
+        ]
+    label_map = {
+        "codex": "Codex",
+        "claude": "Claude",
+        "gemini": "Gemini 网页",
+    }
+    return [{
+        "provider": pid,
+        "key": "primary",
+        "label": label_map.get(kind, str(target.get("name") or pid)),
+        "color": SERIES_COLORS.get(kind, "#77b5ff"),
+        "remaining_key": "auto",
+        "used_key": "auto",
+    }]
+
+
+def build_account_groups(targets: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """按配置中的 group 字段把同一账号下的多个额度目标聚合为账号卡片分组（X 观察位不参与归组）。"""
+    groups: list[dict[str, Any]] = []
+    by_id: dict[str, dict[str, Any]] = {}
+    for t in targets:
+        kind = str(t.get("kind") or provider_kind(str(t["id"])))
+        if kind == "x":
+            continue
+        raw_group = str(t.get("group") or "").strip()
+        gid = raw_group or str(t["id"])
+        title = raw_group or str(t.get("name") or t["id"])
+        if gid not in by_id:
+            entry: dict[str, Any] = {
+                "id": gid,
+                "title": title,
+                "is_grouped": bool(raw_group),
+                "providers": [],
+                "series": [],
+                "trend_url": f"{PUBLIC_API_PREFIX}/groups/{urllib.parse.quote(gid, safe='')}/trend.png",
+            }
+            by_id[gid] = entry
+            groups.append(entry)
+        entry = by_id[gid]
+        entry["providers"].append(str(t["id"]))
+        entry["series"].extend(_provider_series_defs(t))
+    return groups
+
+
+def _group_series_specs(group: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        {
+            "provider": s["provider"],
+            "label": s["label"],
+            "color": s["color"],
+            "remaining_key": s.get("remaining_key", "auto"),
+            "used_key": s.get("used_key", "auto"),
+        }
+        for s in (group.get("series") or [])
+    ]
+
+
 @app.get("/v1/quota/latest")
 def latest(include_disabled: bool = False) -> dict[str, Any]:
     conn = _db()
@@ -2514,7 +2834,12 @@ def latest(include_disabled: bool = False) -> dict[str, Any]:
         providers[row["provider"]] = _serialize_capture_row(row, include_text=True)
     targets = get_all_targets() if include_disabled else get_active_targets()
     active_ids = [t["id"] for t in targets]
-    return {"providers": providers, "provider_order": active_ids, "generated_at": _utc_now()}
+    return {
+        "providers": providers,
+        "provider_order": active_ids,
+        "account_groups": build_account_groups(targets),
+        "generated_at": _utc_now(),
+    }
 
 
 @app.get("/v1/quota/history")
@@ -2534,7 +2859,12 @@ def history(limit: int = 100, include_disabled: bool = False) -> dict[str, Any]:
         if row["provider"] in disabled_ids:
             continue
         result.setdefault(row["provider"], []).append(_serialize_capture_row(row, include_text=False))
-    return {"providers": result, "provider_order": active_ids, "generated_at": _utc_now()}
+    return {
+        "providers": result,
+        "provider_order": active_ids,
+        "account_groups": build_account_groups(targets),
+        "generated_at": _utc_now(),
+    }
 
 
 @app.get("/v1/quota/notifications")
@@ -2583,10 +2913,60 @@ def provider_trend(provider: str, days: int = 7) -> Response:
     conn = _db()
     try:
         label = _provider_label(provider).get("name", provider)
-        png_bytes = generate_weekly_trend_chart(
-            provider=provider,
+        if provider_kind(provider) == "agy":
+            png_bytes = generate_multi_series_trend_chart(
+                conn=conn,
+                series_specs=[
+                    {
+                        "provider": provider,
+                        "label": "AGY · Gemini",
+                        "color": SERIES_COLORS["agy"],
+                        "remaining_key": "weekly_remaining",
+                        "used_key": "weekly_used_percent",
+                    },
+                    {
+                        "provider": provider,
+                        "label": "AGY · Claude/GPT",
+                        "color": SERIES_COLORS["agy_third_party"],
+                        "remaining_key": "third_party_weekly_remaining",
+                        "used_key": "third_party_weekly_used_percent",
+                    },
+                ],
+                title=f"{label} · 周限额趋势",
+                days=days,
+                tz=_display_tz(),
+            )
+        else:
+            png_bytes = generate_weekly_trend_chart(
+                provider=provider,
+                conn=conn,
+                title_label=label,
+                days=days,
+                tz=_display_tz(),
+            )
+        return Response(content=png_bytes, media_type="image/png", headers={"Cache-Control": "no-cache, max-age=60"})
+    finally:
+        conn.close()
+
+
+@app.get("/v1/quota/groups/{group_id}/trend.png")
+@app.get("/console/quota/api/groups/{group_id}/trend.png")
+def group_trend(group_id: str, days: int = 7) -> Response:
+    days = max(1, min(days, 30))
+    targets = get_active_targets()
+    groups = build_account_groups(targets)
+    group = next((g for g in groups if g["id"] == group_id), None)
+    if group is None:
+        all_groups = build_account_groups(get_all_targets())
+        group = next((g for g in all_groups if g["id"] == group_id), None)
+    if group is None:
+        raise HTTPException(status_code=404, detail=f"unknown group: {group_id}")
+    conn = _db()
+    try:
+        png_bytes = generate_multi_series_trend_chart(
             conn=conn,
-            title_label=label,
+            series_specs=_group_series_specs(group),
+            title=f"{group['title']} · 额度综合趋势",
             days=days,
             tz=_display_tz(),
         )

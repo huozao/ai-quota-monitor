@@ -45,10 +45,12 @@ def resolve_runtime_topology(
         raw_accounts=os.getenv("QUOTA_ACCOUNTS"),
         raw_codex_accounts=os.getenv("QUOTA_CODEX_ACCOUNTS"),
         raw_gemini_accounts=os.getenv("QUOTA_GEMINI_ACCOUNTS"),
+        raw_agy_accounts=os.getenv("QUOTA_AGY_ACCOUNTS"),
         x_account=x_account,
         include_claude=env_flag("QUOTA_CLAUDE_ENABLED", True),
         include_codex=env_flag("QUOTA_CODEX_ENABLED", True),
         include_gemini=env_flag("QUOTA_GEMINI_ENABLED", True),
+        include_agy=env_flag("QUOTA_AGY_ENABLED", True),
         include_x=env_flag("QUOTA_X_ENABLED", True),
         disabled_targets=parse_csv_set(os.getenv("QUOTA_DISABLED_TARGETS")),
         target_overrides=state.get("targets"),
@@ -329,6 +331,8 @@ def url_matches_target(url: str, target: dict[str, Any] | str) -> bool:
         return "claude.ai" in lowered
     if kind == "gemini":
         return "gemini.google.com" in lowered
+    if kind == "agy":
+        return "antigravity.google.com" in lowered
     return kind in lowered
 
 

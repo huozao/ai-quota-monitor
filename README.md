@@ -95,20 +95,19 @@ The monitor tracks quota progression over a 7-day rolling window:
   This keeps message cards compact while allowing one-click expansion and native high-resolution image preview.
 - **Consistent Ordering**: Accounts are strictly ordered as Codex primary (`codex`) → Codex secondary (`codex_2`) → Claude (`claude`) → X watch (`x-thsottiaux`) across report text, trend charts, screenshots, and web console tabs.
 
-## Gemini / Antigravity quota monitoring
+## Gemini & Antigravity quota monitoring and account grouping
 
-The collector also supports Google Gemini (`https://gemini.google.com/usage`, shared with
-Antigravity Gemini plans) in both Chinese and English UI layouts:
+The collector supports both consumer Google Gemini (`https://gemini.google.com/usage`, Chinese and
+English layouts) and Google Antigravity Web (`https://antigravity.google.com/remote?settingsOpen=true&settingsScreen=Usage`,
+tracking both `Gemini Models` and `Claude and GPT models` 5-hour/weekly quotas):
 
-- Configure via `QUOTA_GEMINI_ACCOUNTS="gemini:9225:bob@example.com"` (or include
-  `{"id": "gemini", "kind": "gemini", "port": 9225, "name": "Gemini (bob)"}` in `QUOTA_ACCOUNTS`).
-  It can share an existing Chrome CDP port/profile (such as `9225`) with a Codex account under
-  the same Google identity, using isolated tabs and sleep anchors (`about:blank#quota-target=gemini`).
-- Parses short-term usage (`当前用量` / `Current usage`) and weekly limits (`每周限额` / `Weekly limit`),
-  normalizing Chinese (`5:17`, `1月7日15:17`) and English (`5:17 AM`, `Jan 7 at 3:17 PM`) reset
-  timestamps against the container timezone.
-- Reuses `build_quota_card`, weekly trend charts (`/providers/{provider}/trend.png`), Feishu
-  daily reports, and weekly reset alerts automatically.
+- Configure via `QUOTA_GEMINI_ACCOUNTS` / `QUOTA_AGY_ACCOUNTS` or `QUOTA_ACCOUNTS` JSON entries.
+  Multiple services under the same Google/OpenAI identity can share an existing Chrome CDP port
+  (e.g. `9225`) with isolated tabs and sleep anchors (`about:blank#quota-target=<id>`).
+- Optional `"group"` fields in `QUOTA_ACCOUNTS` aggregate multiple quota providers belonging to the
+  same account into a single `account_groups` entry in `/v1/quota/latest` and `/v1/quota/history`,
+  backed by a multi-color combined trend chart at `/v1/quota/groups/{group_id}/trend.png` (also
+  reused in Feishu daily reports).
 
 ## Multi-account support
 

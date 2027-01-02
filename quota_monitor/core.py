@@ -52,17 +52,42 @@ def weekly_reset_candidate(current: dict[str, Any], previous: dict[str, Any] | N
     而 ``weekly_remaining`` 全程 75% 没动过。真正的重置一定伴随剩余额度回升，判据落在剩余
     额度上，重置时间变化只作为附加条件。
     """
+    return _weekly_bucket_reset_candidate(
+        current,
+        previous,
+        remaining_key="weekly_remaining",
+        reset_key="weekly_reset_at",
+    )
+
+
+def third_party_weekly_reset_candidate(current: dict[str, Any], previous: dict[str, Any] | None) -> bool:
+    """Detect weekly-window resets for Antigravity third-party (Claude & GPT) models."""
+    return _weekly_bucket_reset_candidate(
+        current,
+        previous,
+        remaining_key="third_party_weekly_remaining",
+        reset_key="third_party_weekly_reset_at",
+    )
+
+
+def _weekly_bucket_reset_candidate(
+    current: dict[str, Any],
+    previous: dict[str, Any] | None,
+    *,
+    remaining_key: str,
+    reset_key: str,
+) -> bool:
     if not previous or current.get("status") != "healthy" or previous.get("status") != "healthy":
         return False
     now, old = current.get("fields", {}), previous.get("fields", {})
-    remaining, old_remaining = percent(now.get("weekly_remaining")), percent(old.get("weekly_remaining"))
+    remaining, old_remaining = percent(now.get(remaining_key)), percent(old.get(remaining_key))
     if remaining is None or old_remaining is None:
         return False
     delta = remaining - old_remaining
     reset_changed = bool(
-        now.get("weekly_reset_at")
-        and old.get("weekly_reset_at")
-        and now["weekly_reset_at"] != old["weekly_reset_at"]
+        now.get(reset_key)
+        and old.get(reset_key)
+        and now[reset_key] != old[reset_key]
     )
     return (reset_changed and delta > 0) or delta >= 20.0
 
@@ -102,6 +127,7 @@ def limit_reset_candidate(current: dict[str, Any], previous: dict[str, Any] | No
 # 「Resets in 5 min」「Resets at 3:59 AM」「will reset after 2:24 AM.」三种前缀都出现过，
 # 引导词不属于时间本身，跟着进字段会让归一化认不出来。
 _RESET_LINE = re.compile(r"resets?\s+(?:in\s+|at\s+|after\s+)?([^\n]{1,80})", re.I)
+_REFRESH_LINE = re.compile(r"(?:fully\s+)?refresh(?:es)?\s+(?:in\s+|at\s+|after\s+)?([^\n.]{1,80})", re.I)
 _CN_RESET_LINE = re.compile(r"(?:重置时间|将于|将在)\s*[:：]?\s*([^\n]{1,80})")
 _SESSION_IDLE_PATTERNS = ("starts when a message is sent", "starts with your first message")
 # 小节边界。最后一项只当边界用（credits 的重置与额度窗口无关，必须被切在外面）。
@@ -256,6 +282,80 @@ def gemini_reset_sections(text: str) -> dict[str, Any]:
         "anchored": bool(blocks),
         "session_reset": _extract_reset_text(blocks["session"]) if "session" in blocks else None,
         "weekly_reset": _extract_reset_text(blocks["weekly"]) if "weekly" in blocks else None,
+        "blocks": blocks,
+    }
+
+
+_AGY_GROUP_MARKERS = (
+    ("gemini", ("gemini models",)),
+    ("third_party", ("claude and gpt models", "third-party models", "partner models")),
+    ("", ("usage settings loaded", "ai credits", "model credits")),
+)
+_AGY_BUCKET_MARKERS = (
+    ("weekly", ("weekly limit remaining", "weekly limit")),
+    ("five_hour", ("five hour limit remaining", "5-hour limit remaining", "5 hour limit remaining", "five hour limit", "5-hour limit")),
+)
+
+
+def _extract_agy_group_buckets(group_text: str) -> dict[str, dict[str, str | None]]:
+    """从 Antigravity 单个模型组文本块中提取 weekly 与 five_hour 剩余百分比及刷新时间。"""
+    lowered = group_text.lower()
+    positions: list[tuple[str, int, int]] = []
+    for key, markers in _AGY_BUCKET_MARKERS:
+        best_idx = -1
+        best_len = 0
+        for marker in markers:
+            idx = lowered.find(marker)
+            if idx >= 0 and (best_idx < 0 or idx < best_idx):
+                best_idx = idx
+                best_len = len(marker)
+        if best_idx >= 0:
+            positions.append((key, best_idx, best_len))
+    positions.sort(key=lambda item: item[1])
+
+    out: dict[str, dict[str, str | None]] = {}
+    ends = [pos[1] for pos in positions[1:]] + [len(group_text)]
+    for (key, start, _), end in zip(positions, ends):
+        block = group_text[start:end]
+        pct_match = re.search(r"(\d+(?:\.\d+)?\s*%)", block)
+        refresh_match = _REFRESH_LINE.search(block) or _RESET_LINE.search(block)
+        out[key] = {
+            "remaining": pct_match.group(1).strip() if pct_match else None,
+            "reset_at": refresh_match.group(1).strip().rstrip("。.") if refresh_match else None,
+        }
+    return out
+
+
+def agy_quota_sections(text: str) -> dict[str, Any]:
+    """解析 Antigravity Web Settings > Usage 页面的 Gemini Models 与 Claude & GPT models 额度。"""
+    lowered = text.lower()
+    positions: list[tuple[str, int, int]] = []
+    cursor = 0
+    for key, markers in _AGY_GROUP_MARKERS:
+        best_idx = -1
+        best_len = 0
+        for marker in markers:
+            idx = lowered.find(marker, cursor)
+            if idx >= 0 and (best_idx < 0 or idx < best_idx):
+                best_idx = idx
+                best_len = len(marker)
+        if best_idx < 0:
+            continue
+        positions.append((key, best_idx, best_len))
+        cursor = best_idx + best_len
+
+    blocks: dict[str, str] = {}
+    ends = [pos[1] for pos in positions[1:]] + [len(text)]
+    for (key, start, _), end in zip(positions, ends):
+        if key:
+            blocks[key] = text[start:end]
+
+    plan_match = re.search(r"your\s+plan\s*:\s*([^\n]{1,60})", text, flags=re.I)
+    return {
+        "anchored": bool(blocks),
+        "plan": plan_match.group(1).strip() if plan_match else None,
+        "gemini": _extract_agy_group_buckets(blocks["gemini"]) if "gemini" in blocks else {},
+        "third_party": _extract_agy_group_buckets(blocks["third_party"]) if "third_party" in blocks else {},
         "blocks": blocks,
     }
 
@@ -733,6 +833,7 @@ def _apply_target_states(
     include_codex: bool = True,
     include_claude: bool = True,
     include_gemini: bool = True,
+    include_agy: bool = True,
     include_x: bool = True,
     disabled_targets: Iterable[str] | None = None,
     target_overrides: dict[str, bool] | None = None,
@@ -744,6 +845,7 @@ def _apply_target_states(
         "codex": include_codex,
         "claude": include_claude,
         "gemini": include_gemini,
+        "agy": include_agy,
         "x": include_x,
     }
     final: list[dict[str, Any]] = []
@@ -799,6 +901,79 @@ def clean_account_label(raw: str) -> str:
 def clean_gemini_label(raw: str) -> str:
     """从配置提取 Gemini 展示名称，格式化为 Gemini (<name>)。"""
     return _clean_prefixed_label(raw, "Gemini")
+
+
+def clean_agy_label(raw: str) -> str:
+    """从配置提取 Antigravity 展示名称，格式化为 Antigravity (<name>)。"""
+    return _clean_prefixed_label(raw, "Antigravity")
+
+
+AGY_USAGE_URL = "https://antigravity.google.com/remote?settingsOpen=true&settingsScreen=Usage"
+
+
+def parse_agy_account_entry(entry: Any, default_port: int = 9224, index: int = 0) -> dict[str, Any]:
+    """解析单个 Antigravity 账号配置（支持字典或字符串）。"""
+    if isinstance(entry, dict):
+        raw_id = str(entry.get("id") or ("agy" if index == 0 else f"agy_{entry.get('port', default_port)}")).strip()
+        account_id = re.sub(r"[^a-zA-Z0-9_-]", "_", raw_id.split("@")[0]).strip("_") or "agy"
+        port = int(entry.get("port") or entry.get("cdp_port") or default_port)
+        name = clean_agy_label(entry.get("name") or account_id)
+        url = str(entry.get("url") or AGY_USAGE_URL).strip()
+        row: dict[str, Any] = {
+            "id": account_id,
+            "kind": "agy",
+            "name": name,
+            "cdp_port": port,
+            "cdp_url": f"http://127.0.0.1:{port}",
+            "url": url,
+            "icon": "∩",
+            "color": "green",
+            "tag_color": "green",
+        }
+        if entry.get("group"):
+            row["group"] = str(entry["group"]).strip()
+        return row
+
+    text = str(entry or "").strip()
+    if not text:
+        return {}
+    parts = [p.strip() for p in text.split(":") if p.strip()]
+    if len(parts) == 1:
+        clean_user = re.sub(r"[^a-zA-Z0-9_-]", "_", parts[0].split("@")[0].strip()).strip("_")
+        account_id = "agy" if index == 0 else f"agy_{clean_user or default_port}"
+        name = clean_agy_label(parts[0])
+        port = default_port
+    elif len(parts) == 2:
+        if parts[0].isdigit():
+            port = int(parts[0])
+            label_part = parts[1]
+        elif parts[1].isdigit():
+            label_part = parts[0]
+            port = int(parts[1])
+        else:
+            label_part = parts[0]
+            port = default_port
+        clean_user = re.sub(r"[^a-zA-Z0-9_-]", "_", label_part.split("@")[0].strip()).strip("_")
+        account_id = "agy" if index == 0 else f"agy_{clean_user or port}"
+        name = clean_agy_label(label_part)
+    else:
+        raw_id = parts[0]
+        account_id = re.sub(r"[^a-zA-Z0-9_-]", "_", raw_id.split("@")[0]).strip("_") or "agy"
+        port = int(parts[1]) if parts[1].isdigit() else default_port
+        raw_name = ":".join(parts[2:])
+        name = clean_agy_label(raw_name)
+
+    return {
+        "id": account_id,
+        "kind": "agy",
+        "name": name,
+        "cdp_port": port,
+        "cdp_url": f"http://127.0.0.1:{port}",
+        "url": AGY_USAGE_URL,
+        "icon": "∩",
+        "color": "green",
+        "tag_color": "green",
+    }
 
 
 def parse_gemini_account_entry(entry: Any, default_port: int = 9224, index: int = 0) -> dict[str, Any]:
@@ -945,6 +1120,25 @@ def _merge_extra_targets(
                 name=str(raw.get("name") or ""),
                 is_custom=True,
             )
+        elif kind == "agy":
+            acc_id = str(raw.get("id") or "").strip()
+            if not acc_id:
+                continue
+            port = int(raw.get("cdp_port") or raw.get("port") or 9224)
+            item = {
+                "id": acc_id,
+                "kind": "agy",
+                "name": str(raw.get("name") or clean_agy_label(acc_id)),
+                "cdp_port": port,
+                "cdp_url": f"http://127.0.0.1:{port}",
+                "url": str(raw.get("url") or AGY_USAGE_URL),
+                "icon": str(raw.get("icon") or "∩"),
+                "color": str(raw.get("color") or "green"),
+                "tag_color": str(raw.get("tag_color") or "green"),
+                "is_custom": True,
+            }
+            if raw.get("group"):
+                item["group"] = str(raw["group"]).strip()
         elif kind == "gemini":
             acc_id = str(raw.get("id") or "").strip()
             if not acc_id:
@@ -993,8 +1187,10 @@ def resolve_accounts(
     include_claude: bool = True,
     *,
     raw_gemini_accounts: str | None = None,
+    raw_agy_accounts: str | None = None,
     include_codex: bool = True,
     include_gemini: bool = True,
+    include_agy: bool = True,
     include_x: bool = True,
     disabled_targets: Iterable[str] | None = None,
     target_overrides: dict[str, bool] | None = None,
@@ -1021,14 +1217,18 @@ def resolve_accounts(
                         icon = str(item.get("icon") or (
                             "֎" if kind == "codex" else (
                                 "✴️" if kind == "claude" else (
-                                    "✦" if kind == "gemini" else ("📣" if kind == "x" else "•")
+                                    "✦" if kind == "gemini" else (
+                                        "∩" if kind == "agy" else ("📣" if kind == "x" else "•")
+                                    )
                                 )
                             )
                         ))
                         color = str(item.get("color") or (
                             "blue" if kind == "codex" else (
                                 "orange" if kind == "claude" else (
-                                    "purple" if kind == "gemini" else ("wathet" if kind == "x" else "grey")
+                                    "purple" if kind == "gemini" else (
+                                        "green" if kind == "agy" else ("wathet" if kind == "x" else "grey")
+                                    )
                                 )
                             )
                         ))
@@ -1042,7 +1242,9 @@ def resolve_accounts(
                             "https://chatgpt.com/codex/cloud/settings/usage" if kind == "codex" else (
                                 "https://claude.ai/settings/usage" if kind == "claude" else (
                                     "https://gemini.google.com/usage" if kind == "gemini" else (
-                                        f"https://x.com/{account_handle}" if kind == "x" and account_handle else ""
+                                        AGY_USAGE_URL if kind == "agy" else (
+                                            f"https://x.com/{account_handle}" if kind == "x" and account_handle else ""
+                                        )
                                     )
                                 )
                             )
@@ -1059,6 +1261,8 @@ def resolve_accounts(
                             "tag_color": tag_color,
                             "enabled": parse_bool_flag(item.get("enabled"), True),
                         }
+                        if item.get("group"):
+                            row["group"] = str(item["group"]).strip()
                         if account_handle:
                             row["account"] = account_handle
                         results.append(row)
@@ -1069,6 +1273,7 @@ def resolve_accounts(
                             include_codex=include_codex,
                             include_claude=include_claude,
                             include_gemini=include_gemini,
+                            include_agy=include_agy,
                             include_x=include_x,
                             disabled_targets=disabled_targets,
                             target_overrides=target_overrides,
@@ -1135,6 +1340,29 @@ def resolve_accounts(
                 target = parse_gemini_account_entry(entry, 9224 + i, i)
                 if target:
                     gemini_targets.append(target)
+    agy_targets: list[dict[str, Any]] = []
+    if raw_agy_accounts and raw_agy_accounts.strip():
+        text = raw_agy_accounts.strip()
+        if text.startswith("[") or text.startswith("{"):
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, dict):
+                    parsed = [parsed]
+                if isinstance(parsed, list):
+                    for i, item in enumerate(parsed):
+                        target = parse_agy_account_entry(item, 9224 + i, i)
+                        if target:
+                            agy_targets.append(target)
+            except json.JSONDecodeError:
+                pass
+        if not agy_targets:
+            entries = [e.strip() for e in text.split(",") if e.strip()]
+            for i, entry in enumerate(entries):
+                target = parse_agy_account_entry(entry, 9224 + i, i)
+                if target:
+                    agy_targets.append(target)
+    results.extend(agy_targets)
+
     results.extend(gemini_targets)
 
     results.append({
@@ -1159,6 +1387,7 @@ def resolve_accounts(
         include_codex=include_codex,
         include_claude=include_claude,
         include_gemini=include_gemini,
+        include_agy=include_agy,
         include_x=include_x,
         disabled_targets=disabled_targets,
         target_overrides=target_overrides,
@@ -1214,6 +1443,8 @@ def get_chrome_instances(
                 startup_url = "https://claude.ai/"
             elif k == "gemini":
                 startup_url = str(acc.get("url") or "https://gemini.google.com/usage")
+            elif k == "agy":
+                startup_url = str(acc.get("url") or AGY_USAGE_URL)
             elif k == "x":
                 startup_url = str(acc.get("url") or "")
             else:
